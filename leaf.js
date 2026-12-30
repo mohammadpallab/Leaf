@@ -16,11 +16,13 @@
   let k = 1, walking = false, hop = 1, last = 0, clock = 0, raf = 0;
 
   // Interaction state
-  let squeeze = 0;        // body compressing before the blast
-  let blast = 0;          // 1 → 0 while the body swells and fades out
+  let squeeze = 0;        // 1 → 0: body compressing right before the burst
+  let blast = 0;          // 1 → 0: body swelling and fading out
   let dying = false;      // death animation playing — body is still drawn
   let dead = false;       // body gone, waiting to respawn
-  let respawnTimer = 0;
+  let burstPending = false; // particles have not been spawned yet
+  let respawnTimer = 0;   // frames left before the spider is recreated
+  const burstAt = { x: 0, y: 0 };
 
   const particles = [];
   const BLOOD = ['#8b1a1a', '#a52a2a', '#c41e3a', '#4a0e0e', '#2d0a0a', '#6b0f0f', '#3d0a0a'];
@@ -66,6 +68,7 @@
     blast = 0;
     dying = false;
     dead = false;
+    burstPending = false;
     respawnTimer = 0;
     for (const l of legs) {
       l.foot = world(l.rx * k, l.ry * k);
@@ -104,10 +107,7 @@
     return false;
   }
 
-  function triggerBlast(px, py) {
-    if (dead || dying || blast > 0.05 || squeeze > 0.1) return;
-    squeeze = 1;
-
+  function spawnBurst(px, py) {
     // Heavy particle burst, spawned at the hit point
     for (let i = 0; i < 70; i++) {
       const ang = Math.random() * Math.PI * 2;
@@ -142,19 +142,36 @@
         isLeg: true
       });
     }
+  }
 
+  function triggerBlast(px, py) {
+    if (dead || dying || blast > 0 || squeeze > 0) return;
+    squeeze = 1;
+    burstPending = true;
+    burstAt.x = px;
+    burstAt.y = py;
     hop = 0;
-    dying = true;           // NOT dead yet — let squeeze → blast → fade play out
+    dying = true;           // body stays visible through squeeze → blast → fade
   }
 
   function update(dt) {
-    // squeeze → blast
-    if (squeeze > 0) {
-      squeeze = Math.max(0, squeeze - 0.09 * dt);
-      if (dying && squeeze < 0.3 && blast < 0.01) blast = 1;
-    }
-    if (blast > 0) {
-      blast = Math.max(0, blast - 0.03 * dt);
+    // 1) squeeze: ~6 frames, then the particles fly out and the body swells
+    if (dying && burstPending) {
+      squeeze = Math.max(0, squeeze - 0.16 * dt);
+      if (squeeze === 0) {
+        burstPending = false;
+        blast = 1;
+        spawnBurst(burstAt.x, burstAt.y);
+      }
+    } else if (blast > 0) {
+      // 2) blast: ~18 frames (≈0.3s) of swelling + fading
+      blast = Math.max(0, blast - 0.055 * dt);
+      if (blast === 0) {
+        // 3) body is gone → short pause, then respawn
+        dying = false;
+        dead = true;
+        respawnTimer = 40;  // ≈0.65s
+      }
     }
 
     // Particle physics
@@ -167,13 +184,6 @@
       p.life -= 0.016 * dt;
       p.rot += p.spin * dt;
       if (p.life <= 0) particles.splice(i, 1);
-    }
-
-    // Death animation finished → body is gone, start the respawn countdown
-    if (dying && squeeze === 0 && blast === 0) {
-      dying = false;
-      dead = true;
-      respawnTimer = 110;
     }
 
     if (dead) {
@@ -207,7 +217,7 @@
     }
 
     for (const l of legs) l.twitch += 0.03 * dt;
-    hop = Math.min(1, hop + 0.05 * dt);
+    if (!dying) hop = Math.min(1, hop + 0.05 * dt);
 
     for (const l of legs) {
       const goal = world(l.rx * k + speed * 10, l.ry * k);
@@ -438,9 +448,11 @@
     if (dead) return;
 
     const up = Math.sin(Math.PI * hop);
-    // swell while the blast runs (blast: 1 → 0), fade out as it ends
-    const blastScale = 1 + (dying ? (1 - blast) * 0.25 : 0);
-    const alpha = dying ? Math.min(1, blast / 0.3) : 1;
+
+    // While exploding (blast: 1 → 0) the body swells up to 1.45× and fades out
+    const exploding = dying && !burstPending;
+    const blastScale = exploding ? 1 + (1 - blast) * 0.45 : 1;
+    const alpha = exploding ? Math.min(1, blast / 0.3) : 1;
 
     // Shadow
     ctx.save();
@@ -480,7 +492,7 @@
   let note = null;
   if (!reduced) {
     note = document.createElement('p');
-    note.textContent = 'This spider can follow your touch. Touch it and it will die.';
+    note.textContent = 'This spider follows your pointer. Click or tap its body to burst it — it comes back a moment later.';
     note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
     document.body.appendChild(note);
   }
