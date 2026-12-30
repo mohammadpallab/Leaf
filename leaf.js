@@ -23,16 +23,16 @@
   let k = 1, walking = false, hop = 1, last = 0, clock = 0, raf = 0;
 
   // Interaction state
-  let squeeze = 0;          // 1 → 0: body compressing right before the burst
-  let blast = 0;            // 1 → 0: body swelling and fading out
-  let dying = false;        // death animation playing — body is still drawn
-  let dead = false;         // body gone, waiting to respawn
-  let burstPending = false; // particles have not been spawned yet
-  let respawnTimer = 0;     // frames left before the spider is recreated
+  let squeeze = 0;
+  let blast = 0;
+  let dying = false;
+  let dead = false;
+  let burstPending = false;
+  let respawnTimer = 0;
   const burstAt = { x: 0, y: 0 };
 
   const particles = [];
-  const BLOOD = ['#8b1a1a', '#a52a2a', '#c41e3a', '#4a0e0e', '#2d0a0a', '#6b0f0f', '#3d0a0a'];
+  const BLOOD = ['#6b1515', '#8b1a1a', '#a12a2a', '#4a0e0e', '#2d0808', '#5c1010', '#3d0a0a'];
 
   const world = (x, y) => ({
     x: body.x + x * Math.cos(body.a) - y * Math.sin(body.a),
@@ -51,13 +51,12 @@
         group: (i + (s > 0 ? 0 : 1)) % 2,
         foot: null, from: null, t: 1,
         twitch: Math.random() * Math.PI * 2,
-        // Baked bristle jitter: never call Math.random() from the draw loop
         jit: Array.from({ length: 48 }, () => Math.random())
       });
     });
   }
 
-  // Fur: three layers (dark undercoat, mid brown, light tips), pre-baked once
+  // Fur: three layers (dark undercoat, mid, light tips)
   const makeFur = (n, maxLen) => Array.from({ length: n }, () => ({
     a: Math.random() * Math.PI * 2,
     r: 0.15 + Math.sqrt(Math.random()) * 0.87,
@@ -118,7 +117,6 @@
   }
 
   function spawnBurst(px, py) {
-    // Heavy particle burst, spawned at the hit point
     for (let i = 0; i < 70; i++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = 3 + Math.random() * 11;
@@ -134,8 +132,6 @@
         spin: (Math.random() - 0.5) * 0.4
       });
     }
-
-    // Small leg pieces flying
     for (let i = 0; i < 12; i++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = 2 + Math.random() * 7;
@@ -146,7 +142,7 @@
         vy: Math.sin(ang) * spd - 1,
         life: 1.2,
         size: (3 + Math.random() * 6) * k,
-        color: '#3a241c',
+        color: '#2a1c14',
         rot: Math.random() * Math.PI * 2,
         spin: (Math.random() - 0.5) * 0.5,
         isLeg: true
@@ -161,11 +157,10 @@
     burstAt.x = px;
     burstAt.y = py;
     hop = 0;
-    dying = true;           // body stays visible through squeeze → blast → fade
+    dying = true;
   }
 
   function update(dt) {
-    // 1) squeeze: ~6 frames, then the particles fly out and the body swells
     if (dying && burstPending) {
       squeeze = Math.max(0, squeeze - 0.16 * dt);
       if (squeeze === 0) {
@@ -174,17 +169,14 @@
         spawnBurst(burstAt.x, burstAt.y);
       }
     } else if (blast > 0) {
-      // 2) blast: ~18 frames (≈0.3s) of swelling + fading
       blast = Math.max(0, blast - 0.055 * dt);
       if (blast === 0) {
-        // 3) body is gone → short pause, then respawn
         dying = false;
         dead = true;
-        respawnTimer = 40;  // ≈0.65s
+        respawnTimer = 40;
       }
     }
 
-    // Particle physics
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
       p.x += p.vx * dt;
@@ -208,7 +200,6 @@
       return;
     }
 
-    // Normal movement (frozen while the death animation plays)
     const dx = target.x - body.x, dy = target.y - body.y, dist = Math.hypot(dx, dy);
     let speed = 0;
 
@@ -252,7 +243,7 @@
   }
 
   /* ------------------------------------------------------------------ *
-   *  Drawing — a tapered, lit tube with a joint seam, bristles and rim
+   *  Drawing — realistic dark brown / umber palette
    * ------------------------------------------------------------------ */
   function tube(p, q, width, shadow, jit, bristles = true) {
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
@@ -262,7 +253,7 @@
 
     if (shadow) {
       ctx.lineWidth = w * 1.2;
-      ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+      ctx.strokeStyle = 'rgba(0,0,0,0.22)';
       ctx.beginPath();
       ctx.moveTo(p.x, p.y);
       ctx.lineTo(q.x, q.y);
@@ -270,14 +261,15 @@
       return;
     }
 
-    // Which side of the tube faces the screen-space light
+    // Lit side vs shadow side — cooler, deeper browns
     const lit = (LIGHT.x * nx + LIGHT.y * ny) >= 0 ? 1 : -1;
     const hx = p.x + nx * lit * w * 0.55, hy = p.y + ny * lit * w * 0.55;
     const gx = p.x - nx * lit * w * 0.55, gy = p.y - ny * lit * w * 0.55;
     const g = ctx.createLinearGradient(hx, hy, gx, gy);
-    g.addColorStop(0, '#8f5f42');
-    g.addColorStop(0.32, '#57362a');
-    g.addColorStop(1, '#170d09');
+    g.addColorStop(0, '#6b4a38');   // soft highlight (muted)
+    g.addColorStop(0.28, '#3d2a20'); // mid tone
+    g.addColorStop(0.65, '#1f1410'); // deep umber
+    g.addColorStop(1, '#0c0806');    // near black
 
     ctx.lineWidth = w;
     ctx.strokeStyle = g;
@@ -286,9 +278,9 @@
     ctx.lineTo(q.x, q.y);
     ctx.stroke();
 
-    // Dark joint seams at both ends
+    // Dark joint seams
     ctx.lineWidth = w * 0.92;
-    ctx.strokeStyle = 'rgba(8,5,3,0.45)';
+    ctx.strokeStyle = 'rgba(5,3,2,0.55)';
     ctx.beginPath();
     ctx.moveTo(p.x + ux * 1.5 * k, p.y + uy * 1.5 * k);
     ctx.lineTo(p.x + ux * 4.5 * k, p.y + uy * 4.5 * k);
@@ -296,10 +288,10 @@
     ctx.lineTo(q.x - ux * 4.5 * k, q.y - uy * 4.5 * k);
     ctx.stroke();
 
-    // Bristles, all angled slightly toward the foot
+    // Bristles — cooler gray-brown
     if (bristles) {
       ctx.lineWidth = 0.75;
-      ctx.strokeStyle = 'rgba(214,178,138,0.5)';
+      ctx.strokeStyle = 'rgba(160,140,120,0.42)';
       ctx.beginPath();
       let n = 0;
       for (let m = 3 * k; m < d - 3 * k; m += 6 * k) {
@@ -315,9 +307,9 @@
       ctx.stroke();
     }
 
-    // Rim light along the lit edge
-    ctx.lineWidth = Math.max(0.6, w * 0.16);
-    ctx.strokeStyle = 'rgba(228,192,152,0.32)';
+    // Subtle rim light
+    ctx.lineWidth = Math.max(0.6, w * 0.14);
+    ctx.strokeStyle = 'rgba(180,155,130,0.22)';
     ctx.beginPath();
     ctx.moveTo(p.x + nx * lit * w * 0.33 + ux * 2 * k, p.y + ny * lit * w * 0.33 + uy * 2 * k);
     ctx.lineTo(q.x + nx * lit * w * 0.33 - ux * 2 * k, q.y + ny * lit * w * 0.33 - uy * 2 * k);
@@ -349,18 +341,18 @@
     tube(ankle, foot, 4.2, shadow, l.jit, false);
 
     if (!shadow) {
-      // knee knuckle
-      ctx.fillStyle = '#40281e';
+      // knee knuckle — dark
+      ctx.fillStyle = '#2a1c15';
       ctx.beginPath();
       ctx.arc(knee.x, knee.y, 3.4 * k, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = 'rgba(220,185,145,0.35)';
+      ctx.fillStyle = 'rgba(160,135,110,0.28)';
       ctx.beginPath();
       ctx.arc(knee.x - 1.1 * k, knee.y - 1.1 * k, 1.3 * k, 0, Math.PI * 2);
       ctx.fill();
 
       // claw tip
-      ctx.strokeStyle = '#1b100b';
+      ctx.strokeStyle = '#0e0906';
       ctx.lineWidth = 1.6 * k;
       ctx.beginPath();
       ctx.moveTo(foot.x, foot.y);
@@ -369,9 +361,6 @@
     }
   }
 
-  /* ------------------------------------------------------------------ *
-   *  Body: shielded abdomen + prosoma, both furred and lit from up-left
-   * ------------------------------------------------------------------ */
   function lobe(cx, cy, rx, ry, hair, sweep, dark) {
     const lx = lightLocal.x, ly = lightLocal.y;
     const g = ctx.createRadialGradient(
@@ -379,31 +368,35 @@
       cx, cy, rx * 1.12
     );
     if (dark) {
-      g.addColorStop(0, '#6d4833');
-      g.addColorStop(0.42, '#3c2620');
-      g.addColorStop(1, '#110b08');
+      // Abdomen — almost black-brown
+      g.addColorStop(0, '#4a3226');
+      g.addColorStop(0.38, '#2a1c15');
+      g.addColorStop(0.75, '#120c09');
+      g.addColorStop(1, '#070504');
     } else {
-      g.addColorStop(0, '#82543e');
-      g.addColorStop(0.48, '#472b21');
-      g.addColorStop(1, '#140d09');
+      // Prosoma — slightly lighter but still muted
+      g.addColorStop(0, '#5c4030');
+      g.addColorStop(0.4, '#352418');
+      g.addColorStop(0.8, '#18100c');
+      g.addColorStop(1, '#0a0705');
     }
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Soft rim to give the fur some volume
-    ctx.strokeStyle = 'rgba(150,112,84,0.16)';
+    // Soft rim
+    ctx.strokeStyle = 'rgba(110,90,70,0.14)';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx * 0.94, ry * 0.94, 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Fur layers: dark undercoat, mid brown, light tips
+    // Fur layers — cooler, less orange
     const layers = [
-      { w: 1.5, col: 'rgba(18,11,7,0.9)', lm: 1.3 },
-      { w: 1.05, col: 'rgba(106,74,54,0.75)', lm: 0.95 },
-      { w: 0.7, col: 'rgba(224,188,148,0.55)', lm: 0.62 }
+      { w: 1.5, col: 'rgba(12,8,5,0.92)', lm: 1.3 },
+      { w: 1.05, col: 'rgba(70,52,40,0.72)', lm: 0.95 },
+      { w: 0.7, col: 'rgba(170,145,120,0.48)', lm: 0.62 }
     ];
     for (let li = 0; li < 3; li++) {
       const L = layers[li];
@@ -414,7 +407,6 @@
         if (h.layer !== li) continue;
         const px = cx + Math.cos(h.a) * h.r * rx;
         const py = cy + Math.sin(h.a) * h.r * ry;
-        // Sweep every hair backward, then apply its baked curl
         let dirX = Math.cos(h.a) * (1 - sweep) - sweep;
         let dirY = Math.sin(h.a) * (1 - sweep);
         const dl = Math.hypot(dirX, dirY) || 1;
@@ -431,20 +423,19 @@
   }
 
   function drawFace() {
-    // Chelicerae (jaw plates) with fangs
     for (const s of [-1, 1]) {
       ctx.save();
       ctx.translate(30, s * 6.5);
       ctx.rotate(s * 0.32);
       const g = ctx.createLinearGradient(-9, 0, 11, 0);
-      g.addColorStop(0, '#3b2219');
-      g.addColorStop(1, '#150c08');
+      g.addColorStop(0, '#2e1c14');
+      g.addColorStop(1, '#0e0805');
       ctx.fillStyle = g;
       ctx.beginPath();
       ctx.ellipse(2, 0, 9.5, 5.6, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = '#241410';
+      ctx.strokeStyle = '#180f0a';
       ctx.lineWidth = 3;
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -454,44 +445,42 @@
       ctx.restore();
     }
 
-    // Pedipalps — short, forward-pointing feeler legs
     for (const s of [-1, 1]) {
       const a = { x: 19, y: s * 10 };
       const b = { x: 32, y: s * 15 };
       const c = { x: 42, y: s * 11 };
-      ctx.strokeStyle = '#3a241c';
+      ctx.strokeStyle = '#2a1c14';
       ctx.lineWidth = 5;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y);
       ctx.stroke();
-      ctx.strokeStyle = 'rgba(210,175,135,0.35)';
+      ctx.strokeStyle = 'rgba(150,125,100,0.28)';
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y - s); ctx.lineTo(b.x, b.y - s); ctx.lineTo(c.x, c.y - s);
       ctx.stroke();
-      ctx.fillStyle = '#2d1a13';
+      ctx.fillStyle = '#1a100c';
       ctx.beginPath();
       ctx.arc(c.x, c.y, 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Eyes: 2 big forward-facing, 2 medium at the sides, 4 smaller behind
     const eyes = [
       [27, 3.0, 3.1], [23, 8.2, 1.9], [17, 3.6, 1.7], [15, 8.6, 2.1]
     ];
     for (const s of [-1, 1]) {
       for (const [ex, ey, er] of eyes) {
-        ctx.fillStyle = '#050302';
+        ctx.fillStyle = '#030201';
         ctx.beginPath();
         ctx.arc(ex, s * ey, er, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = 'rgba(255,255,255,0.8)';
+        ctx.fillStyle = 'rgba(255,255,255,0.78)';
         ctx.beginPath();
         ctx.arc(ex + er * 0.3, s * ey - er * 0.32, er * 0.34, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = 'rgba(150,180,255,0.35)';
+        ctx.fillStyle = 'rgba(140,165,210,0.28)';
         ctx.beginPath();
         ctx.arc(ex - er * 0.25, s * ey + er * 0.2, er * 0.2, 0, Math.PI * 2);
         ctx.fill();
@@ -504,7 +493,6 @@
     ctx.translate(body.x, body.y);
     ctx.rotate(body.a);
 
-    // Light direction expressed in the spider's local frame
     const c = Math.cos(-body.a), s = Math.sin(-body.a);
     lightLocal.x = LIGHT.x * c - LIGHT.y * s;
     lightLocal.y = LIGHT.x * s + LIGHT.y * c;
@@ -516,12 +504,13 @@
     const breath = Math.sin(clock / 380) * 0.9;
     ctx.scale(1 + breath * 0.01, 1 + breath * 0.007);
 
-    // Abdomen (rear), then dorsal blotches, then prosoma on top
+    // Abdomen
     lobe(-44, 0, 40, 33, rearHair, 0.3, true);
 
+    // Dorsal blotches (darker)
     ctx.save();
-    ctx.globalAlpha = 0.26;
-    ctx.fillStyle = '#120b07';
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = '#080504';
     for (const [dx, dy, rx, ry] of [
       [-10, -14, 6, 4], [-10, 14, 6, 4],
       [-24, -11, 5, 3.5], [-24, 11, 5, 3.5],
@@ -533,13 +522,13 @@
     }
     ctx.restore();
 
-    // Narrow waist joining the two body segments
-    ctx.fillStyle = '#1a0f0a';
+    // Waist
+    ctx.fillStyle = '#100a07';
     ctx.beginPath();
     ctx.ellipse(-13, 0, 7, 6, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Prosoma (cephalothorax)
+    // Prosoma
     lobe(7, 0, 25, 21, frontHair, 0.12, false);
 
     drawFace();
@@ -570,13 +559,10 @@
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Particles are always drawn (they outlive the body)
     drawParticles();
     if (dead) return;
 
     const up = Math.sin(Math.PI * hop);
-
-    // While exploding (blast: 1 → 0) the body swells up to 1.45× and fades out
     const exploding = dying && !burstPending;
     const blastScale = exploding ? 1 + (1 - blast) * 0.45 : 1;
     const alpha = exploding ? Math.min(1, blast / 0.3) : 1;
@@ -586,14 +572,14 @@
     ctx.translate(8 + up * 16, 12 + up * 24);
     ctx.globalAlpha = 0.9 * alpha;
     for (const l of legs) leg(l, true);
-    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
     const c = world(-18 * k, 0);
     ctx.beginPath();
     ctx.ellipse(c.x, c.y, 60 * k, 27 * k, body.a, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
-    // Spider body
+    // Spider
     ctx.save();
     ctx.translate(body.x, body.y);
     const scale = blastScale * (1 + up * 0.22);
@@ -615,11 +601,10 @@
     raf = requestAnimationFrame(frame);
   }
 
-  // Note (only when the spider is actually interactive)
   let note = null;
   if (!reduced) {
     note = document.createElement('p');
-    note.textContent = 'This spider follows your pointer. Tap its body to burst it.  It comes back a moment later.';
+    note.textContent = 'This spider can follow your touch. Touch it and it will die.';
     note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
     document.body.appendChild(note);
   }
@@ -649,7 +634,6 @@
     draw();
   }
 
-  // Teardown (call the returned function if you ever need to remove the spider)
   return () => {
     cancelAnimationFrame(raf);
     ac.abort();
