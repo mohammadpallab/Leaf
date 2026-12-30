@@ -19,17 +19,8 @@
   for (const s of [-1, 1]) {
     [32, 68, 114, 148].forEach((deg, i) => {
       const r = [128, 110, 106, 134][i], a = s * deg * Math.PI / 180;
-      legs.push({ s, i, a, r, rx: 7 + Math.cos(a) * r, ry: Math.sin(a) * r, group: (i + (s > 0 ? 0 : 1)) % 2, foot: null, from: null, t: 1 });
+      legs.push({ s, i, rx: Math.cos(a) * r, ry: Math.sin(a) * r, group: (i + (s > 0 ? 0 : 1)) % 2, foot: null, from: null, t: 1 });
     });
-  }
-
-  function keepInWedge(l, p) {
-    const c = Math.cos(body.a), n = Math.sin(body.a), dx = p.x - body.x, dy = p.y - body.y;
-    const x = dx * c + dy * n - 7 * k, y = -dx * n + dy * c;
-    const off = Math.atan2(Math.sin(Math.atan2(y, x) - l.a), Math.cos(Math.atan2(y, x) - l.a));
-    const a = l.a + Math.max(-0.2, Math.min(0.2, off));
-    const r = Math.max(l.r * 0.82 * k, Math.min(l.r * 1.15 * k, Math.hypot(x, y)));
-    return world(7 * k + Math.cos(a) * r, Math.sin(a) * r);
   }
 
   // fixed random hairs, so they do not flicker
@@ -70,7 +61,6 @@
         l.t = Math.min(1, l.t + 0.15 * dt);
         l.foot = { x: l.from.x + (goal.x - l.from.x) * l.t, y: l.from.y + (goal.y - l.from.y) * l.t };
       }
-      l.foot = keepInWedge(l, l.foot);
     }
   }
 
@@ -99,13 +89,14 @@
   }
 
   function leg(l, shadow) {
-    const hip = world((7 + Math.cos(l.a) * 20) * k, Math.sin(l.a) * 16 * k);
+    const hip = world((22 - l.i * 9) * k, l.s * 13 * k);
     const lift = l.t < 1 ? Math.sin(Math.PI * l.t) * 7 * k : 0;
     const foot = { x: l.foot.x, y: l.foot.y - (shadow ? 0 : lift) };
     let dx = foot.x - hip.x, dy = foot.y - hip.y, d = Math.hypot(dx, dy) || 1;
     const ankle = { x: foot.x - dx / d * 26 * k, y: foot.y - dy / d * 26 * k };
     dx = ankle.x - hip.x; dy = ankle.y - hip.y; d = Math.hypot(dx, dy) || 1;
-    const h = 16 * k * (l.i < 2 ? -l.s : l.s); // front knees bow forward, back knees backward
+    const L = Math.max(58 * k, d / 2);
+    const h = Math.sqrt(Math.max(0, L * L - d * d / 4)) * 0.75 * (l.i < 2 ? l.s : -l.s);
     const knee = { x: hip.x + dx / 2 - dy / d * h, y: hip.y + dy / 2 + dx / d * h };
     segment(hip, knee, 11, shadow);
     segment(knee, ankle, 8, shadow);
@@ -177,6 +168,16 @@
     requestAnimationFrame(frame);
   }
 
+  addEventListener('resize', resize);
+  resize();
+  if (!still) {
+    const move = (e) => { target.x = e.clientX; target.y = e.clientY; };
+    addEventListener('pointermove', move);
+    addEventListener('pointerdown', (e) => { move(e); if (hop >= 1) hop = 0; });
+    document.body.style.touchAction = 'none';
+    requestAnimationFrame(frame);
+  }
+  
   const note = document.createElement('p');
   note.textContent = 'This spider can follow your touch.';
   note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top, 0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.65);pointer-events:none';
