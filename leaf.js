@@ -1,21 +1,27 @@
-// Realistic hairy spider — follows pointer, hop on empty click, blast+recreate when body is touched
+// Realistic hairy spider — follows pointer, hop on empty click, blast + recreate when body is touched
 (() => {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('aria-hidden', 'true');
   canvas.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:1';
   document.body.appendChild(canvas);
   const ctx = canvas.getContext('2d');
-  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const body = { x: innerWidth / 2, y: innerHeight / 2, a: -Math.PI / 2, vx: 0, vy: 0 };
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ac = new AbortController();
+  const on = (t, type, fn, opts) => t.addEventListener(type, fn, { signal: ac.signal, ...opts });
+
+  const body = { x: innerWidth / 2, y: innerHeight / 2, a: -Math.PI / 2 };
   const target = { x: body.x, y: body.y };
-  let k = 1, walking = false, hop = 1, last = 0, clock = 0;
+
+  let k = 1, walking = false, hop = 1, last = 0, clock = 0, raf = 0;
 
   // Interaction state
-  let squeeze = 0;
-  let blast = 0;
-  let dead = false;       // true while exploded / waiting to respawn
-  let respawnTimer = 0;   // countdown before recreate
+  let squeeze = 0;        // body compressing before the blast
+  let blast = 0;          // 1 → 0 while the body swells and fades out
+  let dying = false;      // death animation playing — body is still drawn
+  let dead = false;       // body gone, waiting to respawn
+  let respawnTimer = 0;
+
   const particles = [];
   const BLOOD = ['#8b1a1a', '#a52a2a', '#c41e3a', '#4a0e0e', '#2d0a0a', '#6b0f0f', '#3d0a0a'];
 
@@ -35,7 +41,9 @@
         ry: Math.sin(a) * r,
         group: (i + (s > 0 ? 0 : 1)) % 2,
         foot: null, from: null, t: 1,
-        twitch: Math.random() * Math.PI * 2
+        twitch: Math.random() * Math.PI * 2,
+        // Baked bristle jitter: never call Math.random() from the draw loop
+        jit: Array.from({ length: 48 }, () => Math.random())
       });
     });
   }
@@ -52,12 +60,11 @@
     body.x = x ?? innerWidth / 2;
     body.y = y ?? innerHeight / 2;
     body.a = -Math.PI / 2 + (Math.random() - 0.5) * 0.6;
-    body.vx = 0;
-    body.vy = 0;
     walking = false;
     hop = 1;
     squeeze = 0;
     blast = 0;
+    dying = false;
     dead = false;
     respawnTimer = 0;
     for (const l of legs) {
@@ -81,11 +88,11 @@
         l.t = 1;
       }
     }
-    if (still) draw();
+    if (reduced) draw();
   }
 
   function isHit(px, py) {
-    if (dead) return false;
+    if (dead || dying) return false;
     const dx = px - body.x, dy = py - body.y;
     const cos = Math.cos(-body.a), sin = Math.sin(-body.a);
     const lx = dx * cos - dy * sin;
@@ -98,15 +105,16 @@
   }
 
   function triggerBlast(px, py) {
-    if (dead || blast > 0.05 || squeeze > 0.1) return;
+    if (dead || dying || blast > 0.05 || squeeze > 0.1) return;
     squeeze = 1;
-    // heavy particle burst
+
+    // Heavy particle burst, spawned at the hit point
     for (let i = 0; i < 70; i++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = 3 + Math.random() * 11;
       particles.push({
-        x: body.x + (Math.random() - 0.5) * 50 * k,
-        y: body.y + (Math.random() - 0.5) * 35 * k,
+        x: px + (Math.random() - 0.5) * 24 * k,
+        y: py + (Math.random() - 0.5) * 18 * k,
         vx: Math.cos(ang) * spd,
         vy: Math.sin(ang) * spd - 3,
         life: 1,
@@ -116,7 +124,8 @@
         spin: (Math.random() - 0.5) * 0.4
       });
     }
-    // small leg pieces flying
+
+    // Small leg pieces flying
     for (let i = 0; i < 12; i++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = 2 + Math.random() * 7;
@@ -133,24 +142,22 @@
         isLeg: true
       });
     }
+
     hop = 0;
-    dead = true;
-    respawnTimer = 110; // \~1.8 seconds then recreate
+    dying = true;           // NOT dead yet — let squeeze → blast → fade play out
   }
 
   function update(dt) {
     // squeeze → blast
     if (squeeze > 0) {
       squeeze = Math.max(0, squeeze - 0.09 * dt);
-      if (squeeze < 0.3 && blast < 0.01) {
-        blast = 1;
-      }
+      if (dying && squeeze < 0.3 && blast < 0.01) blast = 1;
     }
     if (blast > 0) {
       blast = Math.max(0, blast - 0.03 * dt);
     }
 
-    // particles physics
+    // Particle physics
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
       p.x += p.vx * dt;
@@ -162,32 +169,41 @@
       if (p.life <= 0) particles.splice(i, 1);
     }
 
-    // respawn countdown
+    // Death animation finished → body is gone, start the respawn countdown
+    if (dying && squeeze === 0 && blast === 0) {
+      dying = false;
+      dead = true;
+      respawnTimer = 110;
+    }
+
     if (dead) {
       if (respawnTimer > 0) {
         respawnTimer -= dt;
       } else {
-        // recreate at a random nearby position
-        const rx = 80 + Math.random() * (innerWidth - 160);
-        const ry = 80 + Math.random() * (innerHeight - 160);
-        resetSpider(rx, ry);
+        const pad = 80;
+        const spanX = Math.max(20, innerWidth - pad * 2);
+        const spanY = Math.max(20, innerHeight - pad * 2);
+        resetSpider(pad + Math.random() * spanX, pad + Math.random() * spanY);
       }
-      return; // no walking while dead
+      return;
     }
 
-    // normal movement
+    // Normal movement (frozen while the death animation plays)
     const dx = target.x - body.x, dy = target.y - body.y, dist = Math.hypot(dx, dy);
-    if (dist > 65 * k) walking = true;
-    if (dist < 28 * k) walking = false;
-
     let speed = 0;
-    if (walking) {
-      const want = Math.atan2(dy, dx) - body.a;
-      const turn = Math.atan2(Math.sin(want), Math.cos(want));
-      body.a += Math.max(-0.065 * dt, Math.min(0.065 * dt, turn));
-      speed = Math.min(3.4, dist * 0.028) * Math.max(0, Math.cos(turn));
-      body.x += Math.cos(body.a) * speed * dt;
-      body.y += Math.sin(body.a) * speed * dt;
+
+    if (!dying) {
+      if (dist > 65 * k) walking = true;
+      if (dist < 28 * k) walking = false;
+
+      if (walking) {
+        const want = Math.atan2(dy, dx) - body.a;
+        const turn = Math.atan2(Math.sin(want), Math.cos(want));
+        body.a += Math.max(-0.065 * dt, Math.min(0.065 * dt, turn));
+        speed = Math.min(3.4, dist * 0.028) * Math.max(0, Math.cos(turn));
+        body.x += Math.cos(body.a) * speed * dt;
+        body.y += Math.sin(body.a) * speed * dt;
+      }
     }
 
     for (const l of legs) l.twitch += 0.03 * dt;
@@ -215,7 +231,7 @@
     body.y = Math.min(Math.max(30, body.y), innerHeight - 30);
   }
 
-  function segment(p, q, width, shadow) {
+  function segment(p, q, width, shadow, jit) {
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
     const ux = dx / d, uy = dy / d;
 
@@ -243,18 +259,19 @@
     ctx.lineTo(q.x - uy * width * k * 0.15, q.y + ux * width * k * 0.15);
     ctx.stroke();
 
+    // Bristles — offsets come from the leg's baked jitter array, so they stay put frame to frame
     ctx.lineWidth = 0.7;
     ctx.strokeStyle = 'rgba(200,160,125,0.55)';
     ctx.beginPath();
+    let n = 0;
     for (let m = 4; m < d - 4; m += 5.5 * k) {
       for (const side of [-1, 1]) {
+        const j = jit[n++ % jit.length];
         const hx = p.x + ux * m - uy * side * width * k * 0.38;
         const hy = p.y + uy * m + ux * side * width * k * 0.38;
+        const out = (4 + j * 3) * k;
         ctx.moveTo(hx, hy);
-        ctx.lineTo(
-          hx - uy * side * (4 + Math.random() * 3) * k + ux * 2 * k,
-          hy + ux * side * (4 + Math.random() * 3) * k + uy * 2 * k
-        );
+        ctx.lineTo(hx - uy * side * out + ux * 2 * k, hy + ux * side * out + uy * 2 * k);
       }
     }
     ctx.stroke();
@@ -286,9 +303,9 @@
       y: hip.y + dy / 2 + dx / d * h
     };
 
-    segment(hip, knee, 10.5, shadow);
-    segment(knee, ankle, 7.5, shadow);
-    segment(ankle, foot, 4.2, shadow);
+    segment(hip, knee, 10.5, shadow, l.jit);
+    segment(knee, ankle, 7.5, shadow, l.jit);
+    segment(ankle, foot, 4.2, shadow, l.jit);
   }
 
   function lobe(x, rx, ry, hair, dark = false) {
@@ -416,21 +433,19 @@
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // always draw particles
+    // Particles are always drawn (they outlive the body)
     drawParticles();
-
-    if (dead) {
-      // only particles while dead (spider is gone)
-      return;
-    }
+    if (dead) return;
 
     const up = Math.sin(Math.PI * hop);
-    const blastScale = 1 + blast * 0.2;
+    // swell while the blast runs (blast: 1 → 0), fade out as it ends
+    const blastScale = 1 + (dying ? (1 - blast) * 0.25 : 0);
+    const alpha = dying ? Math.min(1, blast / 0.3) : 1;
 
-    // shadow
+    // Shadow
     ctx.save();
     ctx.translate(8 + up * 16, 12 + up * 24);
-    ctx.globalAlpha = 0.9 - blast * 0.6;
+    ctx.globalAlpha = 0.9 * alpha;
     for (const l of legs) leg(l, true);
     ctx.fillStyle = 'rgba(0,0,0,0.32)';
     const c = world(-18 * k, 0);
@@ -439,13 +454,13 @@
     ctx.fill();
     ctx.restore();
 
-    // spider body
+    // Spider body
     ctx.save();
     ctx.translate(body.x, body.y);
-    ctx.scale(blastScale * (1 + up * 0.22), blastScale * (1 + up * 0.22));
+    const scale = blastScale * (1 + up * 0.22);
+    ctx.scale(scale, scale);
     ctx.translate(-body.x, -body.y);
-
-    if (blast > 0.35) ctx.globalAlpha = Math.max(0, 1 - (blast - 0.35) * 1.4);
+    ctx.globalAlpha = alpha;
 
     for (const l of legs) leg(l, false);
     torso();
@@ -458,38 +473,48 @@
     clock = time;
     update(dt);
     draw();
-    requestAnimationFrame(frame);
+    raf = requestAnimationFrame(frame);
   }
 
-  // English note
-  const note = document.createElement('p');
-  note.textContent = 'This spider can follow your touch. Touch it and it will die.';
-  note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
-  document.body.appendChild(note);
+  // Note (only when the spider is actually interactive)
+  let note = null;
+  if (!reduced) {
+    note = document.createElement('p');
+    note.textContent = 'This spider can follow your touch. Touch it and it will die.';
+    note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
+    document.body.appendChild(note);
+  }
 
-  addEventListener('resize', resize);
+  on(window, 'resize', resize);
   resize();
 
-  if (!still) {
+  if (!reduced) {
     const move = (e) => {
       target.x = e.clientX;
       target.y = e.clientY;
     };
 
-    addEventListener('pointermove', move);
+    on(window, 'pointermove', move);
 
-    addEventListener('pointerdown', (e) => {
+    on(window, 'pointerdown', (e) => {
       move(e);
       if (isHit(e.clientX, e.clientY)) {
         triggerBlast(e.clientX, e.clientY);
-      } else if (!dead && hop >= 1) {
+      } else if (!dead && !dying && hop >= 1) {
         hop = 0;
       }
     });
 
-    document.body.style.touchAction = 'none';
-    requestAnimationFrame(frame);
+    raf = requestAnimationFrame(frame);
   } else {
     draw();
   }
+
+  // Teardown (call the returned function if you ever need to remove the spider)
+  return () => {
+    cancelAnimationFrame(raf);
+    ac.abort();
+    canvas.remove();
+    if (note) note.remove();
+  };
 })();
