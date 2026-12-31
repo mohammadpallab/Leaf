@@ -604,7 +604,7 @@
   let note = null;
   if (!reduced) {
     note = document.createElement('p');
-    note.textContent = 'This spider can follow your touch. Touch it and it will die.';
+    note.textContent = 'This spider can follow your touch. Do not Touch it.';
     note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
     document.body.appendChild(note);
   }
