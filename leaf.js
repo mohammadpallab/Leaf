@@ -1,691 +1,643 @@
-
+// Realistic hairy spider — follows pointer, hop on empty click, blast + recreate when body is touched
 (() => {
-  'use strict';
-
-  // ==========================================
-  // ANIMATED CAT
-  // Mouse Follow | Walking | Tail | Face
-  // Mobile Touch | Responsive Canvas
-  // ==========================================
-
   const canvas = document.createElement('canvas');
+  canvas.setAttribute('aria-hidden', 'true');
+  canvas.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:1';
+  document.body.appendChild(canvas);
   const ctx = canvas.getContext('2d');
 
-  canvas.style.cssText = `
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    z-index: 10;
-  `;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ac = new AbortController();
+  const on = (t, type, fn, opts) => t.addEventListener(type, fn, { signal: ac.signal, ...opts });
 
-  document.body.appendChild(canvas);
+  // Screen-space light direction (up-left), normalised
+  const LIGHT = (() => {
+    const x = -0.45, y = -0.65, l = Math.hypot(x, y);
+    return { x: x / l, y: y / l };
+  })();
+  const lightLocal = { x: 0, y: 0 };
 
-  const reducedMotion = window.matchMedia(
-    '(prefers-reduced-motion: reduce)'
-  ).matches;
+  const body = { x: innerWidth / 2, y: innerHeight / 2, a: -Math.PI / 2 };
+  const target = { x: body.x, y: body.y };
 
-  let W = innerWidth;
-  let H = innerHeight;
-  let dpr = 1;
+  let k = 1, walking = false, hop = 1, last = 0, clock = 0, raf = 0;
 
-  let time = 0;
-  let lastTime = 0;
-  let raf = 0;
+  // Interaction state
+  let squeeze = 0;
+  let blast = 0;
+  let dying = false;
+  let dead = false;
+  let burstPending = false;
+  let respawnTimer = 0;
+  const burstAt = { x: 0, y: 0 };
 
-  const cat = {
-    x: W / 2,
-    y: H / 2,
-    angle: 0,
-    scale: 1,
-    speed: 0,
-    blink: 0,
-    nextBlink: 180,
-    tail: 0,
-    purr: 0
-  };
+  const particles = [];
+  const BLOOD = ['#6b1515', '#8b1a1a', '#a12a2a', '#4a0e0e', '#2d0808', '#5c1010', '#3d0a0a'];
 
-  const mouse = {
-    x: W / 2,
-    y: H / 2
-  };
+  const world = (x, y) => ({
+    x: body.x + x * Math.cos(body.a) - y * Math.sin(body.a),
+    y: body.y + x * Math.sin(body.a) + y * Math.cos(body.a)
+  });
 
-  const colors = {
-    body: '#bd874f',
-    bodyLight: '#e5bd89',
-    bodyDark: '#704326',
-    fur: '#e7bd88',
-    stripe: '#633b24',
-    nose: '#d98283',
-    innerEar: '#bc7771',
-    eye: '#34241a',
-    white: '#fff0d9',
-    paw: '#8b593b'
-  };
-
-  // ==========================================
-  // RESIZE
-  // ==========================================
-
-  function resize() {
-    W = innerWidth;
-    H = innerHeight;
-
-    dpr = Math.min(devicePixelRatio || 1, 2);
-
-    canvas.width = W * dpr;
-    canvas.height = H * dpr;
-
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    cat.x = Math.min(cat.x, W - 50);
-    cat.y = Math.min(cat.y, H - 50);
-  }
-
-  // ==========================================
-  // POINTER
-  // ==========================================
-
-  function pointerMove(e) {
-    mouse.x = e.clientX;
-    mouse.y = e.clientY;
-  }
-
-  window.addEventListener('pointermove', pointerMove);
-  window.addEventListener('resize', resize);
-
-  // ==========================================
-  // GRADIENT
-  // ==========================================
-
-  function gradient(x1, y1, x2, y2, stops) {
-    const g = ctx.createLinearGradient(x1, y1, x2, y2);
-
-    stops.forEach(([position, color]) => {
-      g.addColorStop(position, color);
+  const legs = [];
+  for (const s of [-1, 1]) {
+    [28, 62, 108, 145].forEach((deg, i) => {
+      const r = [118, 105, 102, 128][i];
+      const a = s * deg * Math.PI / 180;
+      legs.push({
+        s, i,
+        rx: Math.cos(a) * r,
+        ry: Math.sin(a) * r,
+        group: (i + (s > 0 ? 0 : 1)) % 2,
+        foot: null, from: null, t: 1,
+        twitch: Math.random() * Math.PI * 2,
+        jit: Array.from({ length: 48 }, () => Math.random())
+      });
     });
-
-    return g;
   }
 
-  function radial(x, y, r, stops) {
-    const g = ctx.createRadialGradient(x, y, 1, x, y, r);
+  // Fur: three layers (dark undercoat, mid, light tips)
+  const makeFur = (n, maxLen) => Array.from({ length: n }, () => ({
+    a: Math.random() * Math.PI * 2,
+    r: 0.15 + Math.sqrt(Math.random()) * 0.87,
+    len: 3 + Math.random() * maxLen,
+    curl: (Math.random() - 0.5) * 0.7,
+    layer: Math.random() < 0.45 ? 0 : Math.random() < 0.65 ? 1 : 2
+  }));
+  const rearHair = makeFur(260, 9);
+  const frontHair = makeFur(120, 7);
 
-    stops.forEach(([position, color]) => {
-      g.addColorStop(position, color);
-    });
-
-    return g;
-  }
-
-  // ==========================================
-  // FUR TEXTURE
-  // ==========================================
-
-  function furLine(x, y, angle, length, color, width = 1) {
-    ctx.save();
-
-    ctx.translate(x, y);
-    ctx.rotate(angle);
-
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.lineCap = 'round';
-
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.quadraticCurveTo(
-      length * 0.5,
-      -1.5,
-      length,
-      0
-    );
-    ctx.stroke();
-
-    ctx.restore();
-  }
-
-  function bodyFur() {
-    for (let i = 0; i < 95; i++) {
-      const x = -68 + Math.random() * 145;
-      const y = -20 + Math.random() * 40;
-
-      furLine(
-        x,
-        y,
-        Math.random() * 0.5 - 0.25,
-        3 + Math.random() * 6,
-        'rgba(255,225,184,0.3)',
-        0.7
-      );
+  function resetSpider(x, y) {
+    body.x = x ?? innerWidth / 2;
+    body.y = y ?? innerHeight / 2;
+    body.a = -Math.PI / 2 + (Math.random() - 0.5) * 0.6;
+    walking = false;
+    hop = 1;
+    squeeze = 0;
+    blast = 0;
+    dying = false;
+    dead = false;
+    burstPending = false;
+    respawnTimer = 0;
+    for (const l of legs) {
+      l.foot = world(l.rx * k, l.ry * k);
+      l.t = 1;
+      l.from = null;
     }
   }
 
-  // ==========================================
-  // BODY
-  // ==========================================
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = innerWidth * dpr;
+    canvas.height = innerHeight * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    k = Math.max(0.5, Math.min(1.3, Math.min(innerWidth, innerHeight) / 650));
+    if (!dead) {
+      body.x = Math.min(Math.max(40, body.x), innerWidth - 40);
+      body.y = Math.min(Math.max(40, body.y), innerHeight - 40);
+      for (const l of legs) {
+        l.foot = world(l.rx * k, l.ry * k);
+        l.t = 1;
+      }
+    }
+    if (reduced) draw();
+  }
 
-  function drawBody() {
-    // Main body
-    const bodyGradient = radial(
-      -5,
-      -12,
-      85,
-      [
-        [0, '#e7c08f'],
-        [0.3, '#d5a36c'],
-        [0.65, '#b77d49'],
-        [1, '#704326']
-      ]
-    );
+  function isHit(px, py) {
+    if (dead || dying) return false;
+    const dx = px - body.x, dy = py - body.y;
+    const cos = Math.cos(-body.a), sin = Math.sin(-body.a);
+    const lx = dx * cos - dy * sin;
+    const ly = dx * sin + dy * cos;
+    const arx = 42 * k, ary = 32 * k;
+    if ((lx + 38 * k) ** 2 / arx ** 2 + ly ** 2 / ary ** 2 < 1.15) return true;
+    const frx = 28 * k, fry = 23 * k;
+    if ((lx - 8 * k) ** 2 / frx ** 2 + ly ** 2 / fry ** 2 < 1.2) return true;
+    return false;
+  }
 
-    ctx.fillStyle = bodyGradient;
+  function spawnBurst(px, py) {
+    for (let i = 0; i < 70; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 3 + Math.random() * 11;
+      particles.push({
+        x: px + (Math.random() - 0.5) * 24 * k,
+        y: py + (Math.random() - 0.5) * 18 * k,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 3,
+        life: 1,
+        size: (2 + Math.random() * 5) * k,
+        color: BLOOD[Math.floor(Math.random() * BLOOD.length)],
+        rot: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 0.4
+      });
+    }
+    for (let i = 0; i < 12; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2 + Math.random() * 7;
+      particles.push({
+        x: body.x,
+        y: body.y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 1,
+        life: 1.2,
+        size: (3 + Math.random() * 6) * k,
+        color: '#2a1c14',
+        rot: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 0.5,
+        isLeg: true
+      });
+    }
+  }
 
-    ctx.beginPath();
-    ctx.ellipse(
-      -5,
-      0,
-      78,
-      33,
-      0,
-      0,
-      Math.PI * 2
-    );
-    ctx.fill();
+  function triggerBlast(px, py) {
+    if (dead || dying || blast > 0 || squeeze > 0) return;
+    squeeze = 1;
+    burstPending = true;
+    burstAt.x = px;
+    burstAt.y = py;
+    hop = 0;
+    dying = true;
+  }
 
-    // Belly
-    ctx.fillStyle = 'rgba(255,225,185,0.38)';
+  function update(dt) {
+    if (dying && burstPending) {
+      squeeze = Math.max(0, squeeze - 0.16 * dt);
+      if (squeeze === 0) {
+        burstPending = false;
+        blast = 1;
+        spawnBurst(burstAt.x, burstAt.y);
+      }
+    } else if (blast > 0) {
+      blast = Math.max(0, blast - 0.055 * dt);
+      if (blast === 0) {
+        dying = false;
+        dead = true;
+        respawnTimer = 40;
+      }
+    }
 
-    ctx.beginPath();
-    ctx.ellipse(
-      0,
-      17,
-      54,
-      14,
-      0,
-      0,
-      Math.PI * 2
-    );
-    ctx.fill();
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 0.2 * dt;
+      p.vx *= 0.97;
+      p.life -= 0.016 * dt;
+      p.rot += p.spin * dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
 
-    // Body fur
-    ctx.save();
+    if (dead) {
+      if (respawnTimer > 0) {
+        respawnTimer -= dt;
+      } else {
+        const pad = 80;
+        const spanX = Math.max(20, innerWidth - pad * 2);
+        const spanY = Math.max(20, innerHeight - pad * 2);
+        resetSpider(pad + Math.random() * spanX, pad + Math.random() * spanY);
+      }
+      return;
+    }
 
-    ctx.beginPath();
-    ctx.ellipse(-5, 0, 77, 32, 0, 0, Math.PI * 2);
-    ctx.clip();
+    const dx = target.x - body.x, dy = target.y - body.y, dist = Math.hypot(dx, dy);
+    let speed = 0;
 
-    bodyFur();
+    if (!dying) {
+      if (dist > 65 * k) walking = true;
+      if (dist < 28 * k) walking = false;
 
-    ctx.restore();
+      if (walking) {
+        const want = Math.atan2(dy, dx) - body.a;
+        const turn = Math.atan2(Math.sin(want), Math.cos(want));
+        body.a += Math.max(-0.065 * dt, Math.min(0.065 * dt, turn));
+        speed = Math.min(3.4, dist * 0.028) * Math.max(0, Math.cos(turn));
+        body.x += Math.cos(body.a) * speed * dt;
+        body.y += Math.sin(body.a) * speed * dt;
+      }
+    }
 
-    // Back stripes
-    ctx.strokeStyle = 'rgba(91,52,29,0.55)';
-    ctx.lineWidth = 5;
-    ctx.lineCap = 'round';
+    for (const l of legs) l.twitch += 0.03 * dt;
+    if (!dying) hop = Math.min(1, hop + 0.05 * dt);
 
-    for (let i = 0; i < 5; i++) {
-      const x = -42 + i * 17;
+    for (const l of legs) {
+      const goal = world(l.rx * k + speed * 10, l.ry * k);
+      const off = Math.hypot(goal.x - l.foot.x, goal.y - l.foot.y);
+      const free = !legs.some(o => o.group !== l.group && o.t < 1);
+      if (l.t >= 1 && ((off > 22 * k && free) || off > 50 * k)) {
+        l.from = { ...l.foot };
+        l.t = 0;
+      }
+      if (l.t < 1) {
+        l.t = Math.min(1, l.t + 0.16 * dt);
+        const ease = l.t * l.t * (3 - 2 * l.t);
+        l.foot = {
+          x: l.from.x + (goal.x - l.from.x) * ease,
+          y: l.from.y + (goal.y - l.from.y) * ease
+        };
+      }
+    }
 
+    body.x = Math.min(Math.max(30, body.x), innerWidth - 30);
+    body.y = Math.min(Math.max(30, body.y), innerHeight - 30);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Drawing — realistic dark brown / umber palette
+   * ------------------------------------------------------------------ */
+  function tube(p, q, width, shadow, jit, bristles = true) {
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
+    const ux = dx / d, uy = dy / d;
+    const nx = -uy, ny = ux;
+    const w = width * k;
+
+    if (shadow) {
+      ctx.lineWidth = w * 1.2;
+      ctx.strokeStyle = 'rgba(0,0,0,0.22)';
       ctx.beginPath();
-      ctx.moveTo(x, -27);
-      ctx.quadraticCurveTo(x + 5, -16, x + 2, -8);
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(q.x, q.y);
+      ctx.stroke();
+      return;
+    }
+
+    // Lit side vs shadow side — cooler, deeper browns
+    const lit = (LIGHT.x * nx + LIGHT.y * ny) >= 0 ? 1 : -1;
+    const hx = p.x + nx * lit * w * 0.55, hy = p.y + ny * lit * w * 0.55;
+    const gx = p.x - nx * lit * w * 0.55, gy = p.y - ny * lit * w * 0.55;
+    const g = ctx.createLinearGradient(hx, hy, gx, gy);
+    g.addColorStop(0, '#6b4a38');   // soft highlight (muted)
+    g.addColorStop(0.28, '#3d2a20'); // mid tone
+    g.addColorStop(0.65, '#1f1410'); // deep umber
+    g.addColorStop(1, '#0c0806');    // near black
+
+    ctx.lineWidth = w;
+    ctx.strokeStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(q.x, q.y);
+    ctx.stroke();
+
+    // Dark joint seams
+    ctx.lineWidth = w * 0.92;
+    ctx.strokeStyle = 'rgba(5,3,2,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(p.x + ux * 1.5 * k, p.y + uy * 1.5 * k);
+    ctx.lineTo(p.x + ux * 4.5 * k, p.y + uy * 4.5 * k);
+    ctx.moveTo(q.x - ux * 1.5 * k, q.y - uy * 1.5 * k);
+    ctx.lineTo(q.x - ux * 4.5 * k, q.y - uy * 4.5 * k);
+    ctx.stroke();
+
+    // Bristles — cooler gray-brown
+    if (bristles) {
+      ctx.lineWidth = 0.75;
+      ctx.strokeStyle = 'rgba(160,140,120,0.42)';
+      ctx.beginPath();
+      let n = 0;
+      for (let m = 3 * k; m < d - 3 * k; m += 6 * k) {
+        for (const side of [-1, 1]) {
+          const j = jit[n++ % jit.length];
+          const bx = p.x + ux * m + nx * side * w * 0.42;
+          const by = p.y + uy * m + ny * side * w * 0.42;
+          const out = (2.5 + j * 3) * k;
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx + nx * side * out + ux * out * 1.1, by + ny * side * out + uy * out * 1.1);
+        }
+      }
       ctx.stroke();
     }
 
-    // Shoulder
-    ctx.fillStyle = '#c89460';
-
+    // Subtle rim light
+    ctx.lineWidth = Math.max(0.6, w * 0.14);
+    ctx.strokeStyle = 'rgba(180,155,130,0.22)';
     ctx.beginPath();
-    ctx.ellipse(48, 0, 22, 27, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(p.x + nx * lit * w * 0.33 + ux * 2 * k, p.y + ny * lit * w * 0.33 + uy * 2 * k);
+    ctx.lineTo(q.x + nx * lit * w * 0.33 - ux * 2 * k, q.y + ny * lit * w * 0.33 - uy * 2 * k);
+    ctx.stroke();
   }
 
-  // ==========================================
-  // HEAD
-  // ==========================================
-
-  function drawHead() {
-    const headGradient = radial(
-      57,
-      -54,
-      60,
-      [
-        [0, '#f0cf9f'],
-        [0.4, '#d8ad7b'],
-        [0.75, '#b87c49'],
-        [1, '#704326']
-      ]
+  function leg(l, shadow) {
+    const sq = 1 - squeeze * 0.5, sy = 1 + squeeze * 0.3;
+    const breathe = Math.sin(clock / 400 + l.twitch) * 1.5 * k;
+    const hip = world(
+      (20 - l.i * 8.5) * k * sq,
+      l.s * (12 + breathe * 0.3) * k * sy
     );
+    const lift = l.t < 1 ? Math.sin(Math.PI * l.t) * 9 * k : 0;
+    const foot = { x: l.foot.x, y: l.foot.y - (shadow ? 0 : lift) };
 
-    // Head shape
-    ctx.fillStyle = headGradient;
+    let dx = foot.x - hip.x, dy = foot.y - hip.y, d = Math.hypot(dx, dy) || 1;
+    const ankle = { x: foot.x - dx / d * 24 * k, y: foot.y - dy / d * 24 * k };
+    dx = ankle.x - hip.x; dy = ankle.y - hip.y; d = Math.hypot(dx, dy) || 1;
+    const L = Math.max(52 * k, d / 2);
+    const h = Math.sqrt(Math.max(0, L * L - d * d / 4)) * 0.78 * (l.i < 2 ? l.s : -l.s);
+    const knee = {
+      x: hip.x + dx / 2 - dy / d * h,
+      y: hip.y + dy / 2 + dx / d * h
+    };
 
+    tube(hip, knee, 10.5, shadow, l.jit, true);
+    tube(knee, ankle, 7.4, shadow, l.jit, true);
+    tube(ankle, foot, 4.2, shadow, l.jit, false);
+
+    if (!shadow) {
+      // knee knuckle — dark
+      ctx.fillStyle = '#2a1c15';
+      ctx.beginPath();
+      ctx.arc(knee.x, knee.y, 3.4 * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(160,135,110,0.28)';
+      ctx.beginPath();
+      ctx.arc(knee.x - 1.1 * k, knee.y - 1.1 * k, 1.3 * k, 0, Math.PI * 2);
+      ctx.fill();
+
+      // claw tip
+      ctx.strokeStyle = '#0e0906';
+      ctx.lineWidth = 1.6 * k;
+      ctx.beginPath();
+      ctx.moveTo(foot.x, foot.y);
+      ctx.lineTo(foot.x + (foot.x - ankle.x) * 0.22, foot.y + (foot.y - ankle.y) * 0.22);
+      ctx.stroke();
+    }
+  }
+
+  function lobe(cx, cy, rx, ry, hair, sweep, dark) {
+    const lx = lightLocal.x, ly = lightLocal.y;
+    const g = ctx.createRadialGradient(
+      cx + lx * rx * 0.5, cy + ly * ry * 0.5, Math.max(1, rx * 0.06),
+      cx, cy, rx * 1.12
+    );
+    if (dark) {
+      // Abdomen — almost black-brown
+      g.addColorStop(0, '#4a3226');
+      g.addColorStop(0.38, '#2a1c15');
+      g.addColorStop(0.75, '#120c09');
+      g.addColorStop(1, '#070504');
+    } else {
+      // Prosoma — slightly lighter but still muted
+      g.addColorStop(0, '#5c4030');
+      g.addColorStop(0.4, '#352418');
+      g.addColorStop(0.8, '#18100c');
+      g.addColorStop(1, '#0a0705');
+    }
+    ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.ellipse(
-      65,
-      -34,
-      35,
-      32,
-      0,
-      0,
-      Math.PI * 2
-    );
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Ears
-    for (const side of [-1, 1]) {
-      const ey = -56 + side * 2;
+    // Soft rim
+    ctx.strokeStyle = 'rgba(110,90,70,0.14)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx * 0.94, ry * 0.94, 0, 0, Math.PI * 2);
+    ctx.stroke();
 
-      ctx.fillStyle = '#a96e42';
-
+    // Fur layers — cooler, less orange
+    const layers = [
+      { w: 1.5, col: 'rgba(12,8,5,0.92)', lm: 1.3 },
+      { w: 1.05, col: 'rgba(70,52,40,0.72)', lm: 0.95 },
+      { w: 0.7, col: 'rgba(170,145,120,0.48)', lm: 0.62 }
+    ];
+    for (let li = 0; li < 3; li++) {
+      const L = layers[li];
+      ctx.lineWidth = L.w;
+      ctx.strokeStyle = L.col;
       ctx.beginPath();
-      ctx.moveTo(42, ey + 5);
-      ctx.lineTo(38, ey - 30);
-      ctx.quadraticCurveTo(56, ey - 23, 58, ey + 1);
-      ctx.closePath();
+      for (const h of hair) {
+        if (h.layer !== li) continue;
+        const px = cx + Math.cos(h.a) * h.r * rx;
+        const py = cy + Math.sin(h.a) * h.r * ry;
+        let dirX = Math.cos(h.a) * (1 - sweep) - sweep;
+        let dirY = Math.sin(h.a) * (1 - sweep);
+        const dl = Math.hypot(dirX, dirY) || 1;
+        dirX /= dl; dirY /= dl;
+        const cc = Math.cos(h.curl), cs = Math.sin(h.curl);
+        const rdx = dirX * cc - dirY * cs;
+        const rdy = dirX * cs + dirY * cc;
+        const len = h.len * L.lm * (0.55 + h.r * 0.6);
+        ctx.moveTo(px, py);
+        ctx.lineTo(px + rdx * len, py + rdy * len);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawFace() {
+    for (const s of [-1, 1]) {
+      ctx.save();
+      ctx.translate(30, s * 6.5);
+      ctx.rotate(s * 0.32);
+      const g = ctx.createLinearGradient(-9, 0, 11, 0);
+      g.addColorStop(0, '#2e1c14');
+      g.addColorStop(1, '#0e0805');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(2, 0, 9.5, 5.6, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = colors.innerEar;
-
+      ctx.strokeStyle = '#180f0a';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(45, ey);
-      ctx.lineTo(42, ey - 21);
-      ctx.quadraticCurveTo(53, ey - 17, 54, ey + 1);
-      ctx.closePath();
-      ctx.fill();
-
-      // Ear fur
-      furLine(43, ey - 3, -1.4, 8, '#e6bd8c', 1);
+      ctx.moveTo(9, 0);
+      ctx.quadraticCurveTo(13.5, s * 1.2, 11, s * 4.2);
+      ctx.stroke();
+      ctx.restore();
     }
 
-    // Forehead
-    ctx.fillStyle = 'rgba(255,231,193,0.2)';
-
-    ctx.beginPath();
-    ctx.ellipse(64, -50, 20, 10, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Eyes
-    for (const side of [-1, 1]) {
-      const eyeY = -40 + side * 12;
-
-      ctx.fillStyle = colors.eye;
-
+    for (const s of [-1, 1]) {
+      const a = { x: 19, y: s * 10 };
+      const b = { x: 32, y: s * 15 };
+      const c = { x: 42, y: s * 11 };
+      ctx.strokeStyle = '#2a1c14';
+      ctx.lineWidth = 5;
       ctx.beginPath();
-      ctx.ellipse(
-        77,
-        eyeY,
-        4.5,
-        cat.blink > 0 ? 0.6 : 6,
-        -0.1,
-        0,
-        Math.PI * 2
-      );
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(150,125,100,0.28)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y - s); ctx.lineTo(b.x, b.y - s); ctx.lineTo(c.x, c.y - s);
+      ctx.stroke();
+      ctx.fillStyle = '#1a100c';
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 2.6, 0, Math.PI * 2);
       ctx.fill();
+    }
 
-      // Eye shine
-      if (cat.blink <= 0) {
-        ctx.fillStyle = '#fff7dd';
-
+    const eyes = [
+      [27, 3.0, 3.1], [23, 8.2, 1.9], [17, 3.6, 1.7], [15, 8.6, 2.1]
+    ];
+    for (const s of [-1, 1]) {
+      for (const [ex, ey, er] of eyes) {
+        ctx.fillStyle = '#030201';
         ctx.beginPath();
-        ctx.arc(78, eyeY - 2, 1.5, 0, Math.PI * 2);
+        ctx.arc(ex, s * ey, er, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(255,255,255,0.78)';
+        ctx.beginPath();
+        ctx.arc(ex + er * 0.3, s * ey - er * 0.32, er * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(140,165,210,0.28)';
+        ctx.beginPath();
+        ctx.arc(ex - er * 0.25, s * ey + er * 0.2, er * 0.2, 0, Math.PI * 2);
         ctx.fill();
       }
     }
-
-    // Muzzle
-    ctx.fillStyle = '#e8c39b';
-
-    ctx.beginPath();
-    ctx.ellipse(88, -27, 16, 12, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Nose
-    ctx.fillStyle = colors.nose;
-
-    ctx.beginPath();
-    ctx.moveTo(99, -31);
-    ctx.lineTo(106, -26);
-    ctx.lineTo(99, -22);
-    ctx.lineTo(94, -26);
-    ctx.closePath();
-    ctx.fill();
-
-    // Mouth
-    ctx.strokeStyle = '#573524';
-    ctx.lineWidth = 1.2;
-
-    ctx.beginPath();
-    ctx.moveTo(99, -22);
-    ctx.quadraticCurveTo(95, -16, 90, -20);
-    ctx.moveTo(99, -22);
-    ctx.quadraticCurveTo(104, -16, 108, -20);
-    ctx.stroke();
-
-    // Whiskers
-    ctx.strokeStyle = 'rgba(255,238,213,0.9)';
-    ctx.lineWidth = 0.9;
-
-    for (const side of [-1, 1]) {
-      for (let i = 0; i < 3; i++) {
-        const y = -26 + i * 5;
-
-        ctx.beginPath();
-        ctx.moveTo(91, y);
-        ctx.quadraticCurveTo(
-          111,
-          y + side * 3,
-          125,
-          y + side * (9 + i * 3)
-        );
-        ctx.stroke();
-      }
-    }
-
-    // Cheeks
-    ctx.fillStyle = 'rgba(224,144,128,0.25)';
-
-    ctx.beginPath();
-    ctx.arc(87, -20, 7, 0, Math.PI * 2);
-    ctx.fill();
   }
 
-  // ==========================================
-  // TAIL
-  // ==========================================
-
-  function drawTail() {
-    const wag = Math.sin(time / 230) * 15;
-    const curl = Math.sin(time / 380) * 10;
-
+  function torso() {
     ctx.save();
+    ctx.translate(body.x, body.y);
+    ctx.rotate(body.a);
 
+    const c = Math.cos(-body.a), s = Math.sin(-body.a);
+    lightLocal.x = LIGHT.x * c - LIGHT.y * s;
+    lightLocal.y = LIGHT.x * s + LIGHT.y * c;
+
+    const sq = 1 - squeeze * 0.5;
+    const sy = 1 + squeeze * 0.3;
+    ctx.scale(k * sq, k * sy);
+
+    const breath = Math.sin(clock / 380) * 0.9;
+    ctx.scale(1 + breath * 0.01, 1 + breath * 0.007);
+
+    // Abdomen
+    lobe(-44, 0, 40, 33, rearHair, 0.3, true);
+
+    // Dorsal blotches (darker)
+    ctx.save();
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = '#080504';
+    for (const [dx, dy, rx, ry] of [
+      [-10, -14, 6, 4], [-10, 14, 6, 4],
+      [-24, -11, 5, 3.5], [-24, 11, 5, 3.5],
+      [-38, 0, 6, 4], [-18, 0, 9, 5]
+    ]) {
+      ctx.beginPath();
+      ctx.ellipse(-44 + dx, dy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Waist
+    ctx.fillStyle = '#100a07';
+    ctx.beginPath();
+    ctx.ellipse(-13, 0, 7, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Prosoma
+    lobe(7, 0, 25, 21, frontHair, 0.12, false);
+
+    drawFace();
+
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      if (p.isLeg) {
+        ctx.fillRect(-p.size * 0.5, -p.size * 0.15, p.size, p.size * 0.3);
+      } else {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.size, p.size * 0.7, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, innerWidth, innerHeight);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Tail shadow
-    ctx.strokeStyle = 'rgba(65,35,20,0.25)';
-    ctx.lineWidth = 17;
+    drawParticles();
+    if (dead) return;
 
-    ctx.beginPath();
-    ctx.moveTo(-65, -5);
-    ctx.quadraticCurveTo(
-      -125,
-      -50 - wag,
-      -112,
-      -83 - curl
-    );
-    ctx.stroke();
+    const up = Math.sin(Math.PI * hop);
+    const exploding = dying && !burstPending;
+    const blastScale = exploding ? 1 + (1 - blast) * 0.45 : 1;
+    const alpha = exploding ? Math.min(1, blast / 0.3) : 1;
 
-    // Tail body
-    ctx.strokeStyle = gradient(
-      -60, 0, -130, -90,
-      [
-        [0, '#c28b53'],
-        [0.4, '#d6a56d'],
-        [0.8, '#9a6539'],
-        [1, '#714328']
-      ]
-    );
-
-    ctx.lineWidth = 14;
-
-    ctx.beginPath();
-    ctx.moveTo(-65, -5);
-    ctx.bezierCurveTo(
-      -100,
-      -42 - wag,
-      -145,
-      -38 + wag,
-      -112,
-      -83 - curl
-    );
-    ctx.stroke();
-
-    // Tail tip
-    ctx.strokeStyle = '#e1b37d';
-    ctx.lineWidth = 4;
-
-    ctx.beginPath();
-    ctx.moveTo(-112, -83 - curl);
-    ctx.lineTo(-117, -91 - curl);
-    ctx.stroke();
-
-    // Tail fur
-    for (let i = 0; i < 16; i++) {
-      furLine(
-        -70 - i * 3,
-        -13 - Math.sin(i * 0.2) * 5,
-        -0.6,
-        4,
-        'rgba(255,224,182,0.5)',
-        0.8
-      );
-    }
-
-    ctx.restore();
-  }
-
-  // ==========================================
-  // LEGS
-  // ==========================================
-
-  function drawLeg(x, phase, front = false) {
-    const walk = Math.sin(time / 95 + phase);
-    const lift = Math.max(0, Math.cos(time / 95 + phase)) * 9;
-
-    const upper = front ? 24 : 27;
-    const lower = front ? 25 : 28;
-
-    const swing = walk * 9;
-
+    // Shadow
     ctx.save();
-    ctx.translate(x, 20);
-
-    // Upper leg
-    const legGradient = gradient(
-      0, 0, 0, 48,
-      [
-        [0, '#d9aa74'],
-        [0.5, '#bb8250'],
-        [1, '#704326']
-      ]
-    );
-
-    ctx.strokeStyle = legGradient;
-    ctx.lineWidth = 10;
-    ctx.lineCap = 'round';
-
+    ctx.translate(8 + up * 16, 12 + up * 24);
+    ctx.globalAlpha = 0.9 * alpha;
+    for (const l of legs) leg(l, true);
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
+    const c = world(-18 * k, 0);
     ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(swing * 0.5, upper);
-    ctx.stroke();
-
-    // Lower leg
-    ctx.lineWidth = 7;
-
-    ctx.beginPath();
-    ctx.moveTo(swing * 0.5, upper);
-    ctx.lineTo(
-      swing + (front ? 4 : -3),
-      upper + lower - lift
-    );
-    ctx.stroke();
-
-    // Paw
-    ctx.fillStyle = colors.paw;
-
-    ctx.beginPath();
-    ctx.ellipse(
-      swing + (front ? 4 : -3),
-      upper + lower - lift,
-      8,
-      5,
-      0,
-      0,
-      Math.PI * 2
-    );
+    ctx.ellipse(c.x, c.y, 60 * k, 27 * k, body.a, 0, Math.PI * 2);
     ctx.fill();
-
-    // Paw highlights
-    ctx.strokeStyle = 'rgba(255,224,185,0.5)';
-    ctx.lineWidth = 1;
-
-    ctx.beginPath();
-    ctx.moveTo(swing - 3, upper + lower - lift);
-    ctx.lineTo(swing + 4, upper + lower - lift);
-    ctx.stroke();
-
     ctx.restore();
-  }
 
-  function drawLegs() {
-    // Back legs
-    drawLeg(-48, 0, false);
-    drawLeg(-48, Math.PI, false);
-
-    // Front legs
-    drawLeg(40, Math.PI, true);
-    drawLeg(40, 0, true);
-  }
-
-  // ==========================================
-  // COMPLETE CAT
-  // ==========================================
-
-  function drawCat() {
+    // Spider
     ctx.save();
+    ctx.translate(body.x, body.y);
+    const scale = blastScale * (1 + up * 0.22);
+    ctx.scale(scale, scale);
+    ctx.translate(-body.x, -body.y);
+    ctx.globalAlpha = alpha;
 
-    ctx.translate(cat.x, cat.y);
-    ctx.rotate(cat.angle);
-
-    ctx.scale(cat.scale, cat.scale);
-
-    // Ground shadow
-    ctx.fillStyle = 'rgba(0,0,0,0.15)';
-
-    ctx.beginPath();
-    ctx.ellipse(-5, 55, 75, 9, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    drawTail();
-    drawLegs();
-    drawBody();
-    drawHead();
-
+    for (const l of legs) leg(l, false);
+    torso();
     ctx.restore();
   }
 
-  // ==========================================
-  // UPDATE
-  // ==========================================
-
-  function update(dt) {
-    const dx = mouse.x - cat.x;
-    const dy = mouse.y - cat.y;
-
-    const distance = Math.hypot(dx, dy);
-
-    const moving = distance > 35;
-
-    if (moving) {
-      const desiredAngle = Math.atan2(dy, dx);
-
-      let difference = desiredAngle - cat.angle;
-
-      difference = Math.atan2(
-        Math.sin(difference),
-        Math.cos(difference)
-      );
-
-      cat.angle += Math.max(
-        -0.07 * dt,
-        Math.min(0.07 * dt, difference)
-      );
-
-      const speed = Math.min(
-        3.5,
-        distance * 0.025
-      );
-
-      cat.x += Math.cos(cat.angle) * speed * dt;
-      cat.y += Math.sin(cat.angle) * speed * dt;
-
-      cat.speed = speed;
-    } else {
-      cat.speed *= 0.9;
-    }
-
-    cat.scale = Math.min(
-      1.05,
-      Math.max(0.7, Math.min(W, H) / 700)
-    );
-
-    // Blink
-    cat.nextBlink -= dt;
-
-    if (cat.nextBlink <= 0) {
-      cat.blink = 1;
-      cat.nextBlink = 180 + Math.random() * 200;
-    }
-
-    if (cat.blink > 0) {
-      cat.blink = Math.max(0, cat.blink - 0.22 * dt);
-    }
-
-    cat.x = Math.max(100, Math.min(W - 100, cat.x));
-    cat.y = Math.max(100, Math.min(H - 100, cat.y));
+  function frame(time) {
+    const dt = Math.min(3, (time - last) / 16.67 || 1);
+    last = time;
+    clock = time;
+    update(dt);
+    draw();
+    raf = requestAnimationFrame(frame);
   }
 
-  // ==========================================
-  // RENDER
-  // ==========================================
-
-  function render() {
-    ctx.clearRect(0, 0, W, H);
-
-    drawCat();
+  let note = null;
+  if (!reduced) {
+    note = document.createElement('p');
+    note.textContent = 'This spider can follow your touch. Do not touch it.';
+    note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
+    document.body.appendChild(note);
   }
 
-  function animate(now) {
-    const dt = Math.min(
-      2.5,
-      (now - lastTime) / 16.67 || 1
-    );
-
-    lastTime = now;
-    time = now;
-
-    if (!reducedMotion) {
-      update(dt);
-    }
-
-    render();
-
-    raf = requestAnimationFrame(animate);
-  }
-
-  // ==========================================
-  // START
-  // ==========================================
-
+  on(window, 'resize', resize);
   resize();
 
-  if (reducedMotion) {
-    render();
+  if (!reduced) {
+    const move = (e) => {
+      target.x = e.clientX;
+      target.y = e.clientY;
+    };
+
+    on(window, 'pointermove', move);
+
+    on(window, 'pointerdown', (e) => {
+      move(e);
+      if (isHit(e.clientX, e.clientY)) {
+        triggerBlast(e.clientX, e.clientY);
+      } else if (!dead && !dying && hop >= 1) {
+        hop = 0;
+      }
+    });
+
+    raf = requestAnimationFrame(frame);
   } else {
-    raf = requestAnimationFrame(animate);
+    draw();
   }
 
-  // ==========================================
-  // CLEANUP
-  // ==========================================
-
-  window.addEventListener('pagehide', () => {
+  return () => {
     cancelAnimationFrame(raf);
+    ac.abort();
     canvas.remove();
-  }, { once: true });
-
+    if (note) note.remove();
+  };
 })();
