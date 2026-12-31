@@ -1,14 +1,38 @@
-// A hairy spider that walks after the pointer. Tap or click to make it hop.
+// Realistic hairy spider — follows pointer, hop on empty click, blast + recreate when body is touched
 (() => {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('aria-hidden', 'true');
   canvas.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:1';
   document.body.appendChild(canvas);
   const ctx = canvas.getContext('2d');
-  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ac = new AbortController();
+  const on = (t, type, fn, opts) => t.addEventListener(type, fn, { signal: ac.signal, ...opts });
+
+  // Screen-space light direction (up-left), normalised
+  const LIGHT = (() => {
+    const x = -0.45, y = -0.65, l = Math.hypot(x, y);
+    return { x: x / l, y: y / l };
+  })();
+  const lightLocal = { x: 0, y: 0 };
+
   const body = { x: innerWidth / 2, y: innerHeight / 2, a: -Math.PI / 2 };
   const target = { x: body.x, y: body.y };
-  let k = 1, walking = false, hop = 1, last = 0, clock = 0;
+
+  let k = 1, walking = false, hop = 1, last = 0, clock = 0, raf = 0;
+
+  // Interaction state
+  let squeeze = 0;
+  let blast = 0;
+  let dying = false;
+  let dead = false;
+  let burstPending = false;
+  let respawnTimer = 0;
+  const burstAt = { x: 0, y: 0 };
+
+  const particles = [];
+  const BLOOD = ['#6b1515', '#8b1a1a', '#a12a2a', '#4a0e0e', '#2d0808', '#5c1010', '#3d0a0a'];
 
   const world = (x, y) => ({
     x: body.x + x * Math.cos(body.a) - y * Math.sin(body.a),
@@ -17,178 +41,603 @@
 
   const legs = [];
   for (const s of [-1, 1]) {
-    [32, 68, 114, 148].forEach((deg, i) => {
-      const r = [128, 110, 106, 134][i], a = s * deg * Math.PI / 180;
-      legs.push({ s, i, a, r, rx: 7 + Math.cos(a) * r, ry: Math.sin(a) * r, group: (i + (s > 0 ? 0 : 1)) % 2, foot: null, from: null, t: 1 });
+    [28, 62, 108, 145].forEach((deg, i) => {
+      const r = [118, 105, 102, 128][i];
+      const a = s * deg * Math.PI / 180;
+      legs.push({
+        s, i,
+        rx: Math.cos(a) * r,
+        ry: Math.sin(a) * r,
+        group: (i + (s > 0 ? 0 : 1)) % 2,
+        foot: null, from: null, t: 1,
+        twitch: Math.random() * Math.PI * 2,
+        jit: Array.from({ length: 48 }, () => Math.random())
+      });
     });
   }
 
-  function keepInWedge(l, p) {
-    const c = Math.cos(body.a), n = Math.sin(body.a), dx = p.x - body.x, dy = p.y - body.y;
-    const x = dx * c + dy * n - 7 * k, y = -dx * n + dy * c;
-    const off = Math.atan2(Math.sin(Math.atan2(y, x) - l.a), Math.cos(Math.atan2(y, x) - l.a));
-    const a = l.a + Math.max(-0.2, Math.min(0.2, off));
-    const r = Math.max(l.r * 0.82 * k, Math.min(l.r * 1.15 * k, Math.hypot(x, y)));
-    return world(7 * k + Math.cos(a) * r, Math.sin(a) * r);
-  }
+  // Fur: three layers (dark undercoat, mid, light tips)
+  const makeFur = (n, maxLen) => Array.from({ length: n }, () => ({
+    a: Math.random() * Math.PI * 2,
+    r: 0.15 + Math.sqrt(Math.random()) * 0.87,
+    len: 3 + Math.random() * maxLen,
+    curl: (Math.random() - 0.5) * 0.7,
+    layer: Math.random() < 0.45 ? 0 : Math.random() < 0.65 ? 1 : 2
+  }));
+  const rearHair = makeFur(260, 9);
+  const frontHair = makeFur(120, 7);
 
-  // fixed random hairs, so they do not flicker
-  const hairs = (n) => Array.from({ length: n }, () => ({ a: Math.random() * Math.PI * 2, r: Math.sqrt(Math.random()), len: 4 + Math.random() * 7 }));
-  const rearHair = hairs(260), frontHair = hairs(110);
+  function resetSpider(x, y) {
+    body.x = x ?? innerWidth / 2;
+    body.y = y ?? innerHeight / 2;
+    body.a = -Math.PI / 2 + (Math.random() - 0.5) * 0.6;
+    walking = false;
+    hop = 1;
+    squeeze = 0;
+    blast = 0;
+    dying = false;
+    dead = false;
+    burstPending = false;
+    respawnTimer = 0;
+    for (const l of legs) {
+      l.foot = world(l.rx * k, l.ry * k);
+      l.t = 1;
+      l.from = null;
+    }
+  }
 
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
+    canvas.width = innerWidth * dpr;
+    canvas.height = innerHeight * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    k = Math.max(0.55, Math.min(1.25, Math.min(innerWidth, innerHeight) / 650));
-    body.x = Math.min(body.x, innerWidth); body.y = Math.min(body.y, innerHeight);
-    for (const l of legs) { l.foot = world(l.rx * k, l.ry * k); l.t = 1; }
-    if (still) draw();
+    k = Math.max(0.5, Math.min(1.3, Math.min(innerWidth, innerHeight) / 650));
+    if (!dead) {
+      body.x = Math.min(Math.max(40, body.x), innerWidth - 40);
+      body.y = Math.min(Math.max(40, body.y), innerHeight - 40);
+      for (const l of legs) {
+        l.foot = world(l.rx * k, l.ry * k);
+        l.t = 1;
+      }
+    }
+    if (reduced) draw();
+  }
+
+  function isHit(px, py) {
+    if (dead || dying) return false;
+    const dx = px - body.x, dy = py - body.y;
+    const cos = Math.cos(-body.a), sin = Math.sin(-body.a);
+    const lx = dx * cos - dy * sin;
+    const ly = dx * sin + dy * cos;
+    const arx = 42 * k, ary = 32 * k;
+    if ((lx + 38 * k) ** 2 / arx ** 2 + ly ** 2 / ary ** 2 < 1.15) return true;
+    const frx = 28 * k, fry = 23 * k;
+    if ((lx - 8 * k) ** 2 / frx ** 2 + ly ** 2 / fry ** 2 < 1.2) return true;
+    return false;
+  }
+
+  function spawnBurst(px, py) {
+    for (let i = 0; i < 70; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 3 + Math.random() * 11;
+      particles.push({
+        x: px + (Math.random() - 0.5) * 24 * k,
+        y: py + (Math.random() - 0.5) * 18 * k,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 3,
+        life: 1,
+        size: (2 + Math.random() * 5) * k,
+        color: BLOOD[Math.floor(Math.random() * BLOOD.length)],
+        rot: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 0.4
+      });
+    }
+    for (let i = 0; i < 12; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2 + Math.random() * 7;
+      particles.push({
+        x: body.x,
+        y: body.y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 1,
+        life: 1.2,
+        size: (3 + Math.random() * 6) * k,
+        color: '#2a1c14',
+        rot: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 0.5,
+        isLeg: true
+      });
+    }
+  }
+
+  function triggerBlast(px, py) {
+    if (dead || dying || blast > 0 || squeeze > 0) return;
+    squeeze = 1;
+    burstPending = true;
+    burstAt.x = px;
+    burstAt.y = py;
+    hop = 0;
+    dying = true;
   }
 
   function update(dt) {
-    const dx = target.x - body.x, dy = target.y - body.y, dist = Math.hypot(dx, dy);
-    // start and stop at different distances so it never jitters or circles
-    if (dist > 70 * k) walking = true;
-    if (dist < 30 * k) walking = false;
-    let speed = 0;
-    if (walking) {
-      const want = Math.atan2(dy, dx) - body.a;
-      const turn = Math.atan2(Math.sin(want), Math.cos(want));
-      body.a += Math.max(-0.07 * dt, Math.min(0.07 * dt, turn));
-      speed = Math.min(3.6, dist * 0.03) * Math.max(0, Math.cos(turn)); // turn first, then walk
-      body.x += Math.cos(body.a) * speed * dt;
-      body.y += Math.sin(body.a) * speed * dt;
+    if (dying && burstPending) {
+      squeeze = Math.max(0, squeeze - 0.16 * dt);
+      if (squeeze === 0) {
+        burstPending = false;
+        blast = 1;
+        spawnBurst(burstAt.x, burstAt.y);
+      }
+    } else if (blast > 0) {
+      blast = Math.max(0, blast - 0.055 * dt);
+      if (blast === 0) {
+        dying = false;
+        dead = true;
+        respawnTimer = 40;
+      }
     }
-    hop = Math.min(1, hop + 0.045 * dt);
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 0.2 * dt;
+      p.vx *= 0.97;
+      p.life -= 0.016 * dt;
+      p.rot += p.spin * dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    if (dead) {
+      if (respawnTimer > 0) {
+        respawnTimer -= dt;
+      } else {
+        const pad = 80;
+        const spanX = Math.max(20, innerWidth - pad * 2);
+        const spanY = Math.max(20, innerHeight - pad * 2);
+        resetSpider(pad + Math.random() * spanX, pad + Math.random() * spanY);
+      }
+      return;
+    }
+
+    const dx = target.x - body.x, dy = target.y - body.y, dist = Math.hypot(dx, dy);
+    let speed = 0;
+
+    if (!dying) {
+      if (dist > 65 * k) walking = true;
+      if (dist < 28 * k) walking = false;
+
+      if (walking) {
+        const want = Math.atan2(dy, dx) - body.a;
+        const turn = Math.atan2(Math.sin(want), Math.cos(want));
+        body.a += Math.max(-0.065 * dt, Math.min(0.065 * dt, turn));
+        speed = Math.min(3.4, dist * 0.028) * Math.max(0, Math.cos(turn));
+        body.x += Math.cos(body.a) * speed * dt;
+        body.y += Math.sin(body.a) * speed * dt;
+      }
+    }
+
+    for (const l of legs) l.twitch += 0.03 * dt;
+    if (!dying) hop = Math.min(1, hop + 0.05 * dt);
+
     for (const l of legs) {
-      const goal = world(l.rx * k + speed * 9, l.ry * k);
+      const goal = world(l.rx * k + speed * 10, l.ry * k);
       const off = Math.hypot(goal.x - l.foot.x, goal.y - l.foot.y);
       const free = !legs.some(o => o.group !== l.group && o.t < 1);
-      if (l.t >= 1 && ((off > 24 * k && free) || off > 55 * k)) { l.from = { ...l.foot }; l.t = 0; }
-      if (l.t < 1) {
-        l.t = Math.min(1, l.t + 0.15 * dt);
-        l.foot = { x: l.from.x + (goal.x - l.from.x) * l.t, y: l.from.y + (goal.y - l.from.y) * l.t };
+      if (l.t >= 1 && ((off > 22 * k && free) || off > 50 * k)) {
+        l.from = { ...l.foot };
+        l.t = 0;
       }
-      l.foot = keepInWedge(l, l.foot);
+      if (l.t < 1) {
+        l.t = Math.min(1, l.t + 0.16 * dt);
+        const ease = l.t * l.t * (3 - 2 * l.t);
+        l.foot = {
+          x: l.from.x + (goal.x - l.from.x) * ease,
+          y: l.from.y + (goal.y - l.from.y) * ease
+        };
+      }
     }
+
+    body.x = Math.min(Math.max(30, body.x), innerWidth - 30);
+    body.y = Math.min(Math.max(30, body.y), innerHeight - 30);
   }
 
-  // one leg segment: tapered look, pale joint band and side hairs
-  function segment(p, q, width, shadow) {
-    ctx.lineWidth = width * k;
-    ctx.strokeStyle = shadow ? 'rgba(0,0,0,0.35)' : '#4a2f27';
-    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
-    if (shadow) return;
+  /* ------------------------------------------------------------------ *
+   *  Drawing — realistic dark brown / umber palette
+   * ------------------------------------------------------------------ */
+  function tube(p, q, width, shadow, jit, bristles = true) {
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
     const ux = dx / d, uy = dy / d;
-    ctx.lineWidth = 0.8;
-    ctx.strokeStyle = 'rgba(214,170,135,0.75)';
-    ctx.beginPath();
-    for (let m = 3; m < d; m += 4 * k) {
-      for (const side of [-1, 1]) {
-        const x = p.x + ux * m - uy * side * width * k * 0.35, y = p.y + uy * m + ux * side * width * k * 0.35;
-        ctx.moveTo(x, y);
-        ctx.lineTo(x - uy * side * 6 * k + ux * 4 * k, y + ux * side * 6 * k + uy * 4 * k);
-      }
+    const nx = -uy, ny = ux;
+    const w = width * k;
+
+    if (shadow) {
+      ctx.lineWidth = w * 1.2;
+      ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(q.x, q.y);
+      ctx.stroke();
+      return;
     }
+
+    // Lit side vs shadow side — cooler, deeper browns
+    const lit = (LIGHT.x * nx + LIGHT.y * ny) >= 0 ? 1 : -1;
+    const hx = p.x + nx * lit * w * 0.55, hy = p.y + ny * lit * w * 0.55;
+    const gx = p.x - nx * lit * w * 0.55, gy = p.y - ny * lit * w * 0.55;
+    const g = ctx.createLinearGradient(hx, hy, gx, gy);
+    g.addColorStop(0, '#6b4a38');   // soft highlight (muted)
+    g.addColorStop(0.28, '#3d2a20'); // mid tone
+    g.addColorStop(0.65, '#1f1410'); // deep umber
+    g.addColorStop(1, '#0c0806');    // near black
+
+    ctx.lineWidth = w;
+    ctx.strokeStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(q.x, q.y);
     ctx.stroke();
-    ctx.lineWidth = width * k * 0.9;
-    ctx.strokeStyle = '#b9805a';
-    ctx.beginPath(); ctx.moveTo(q.x - ux * 5 * k, q.y - uy * 5 * k); ctx.lineTo(q.x - ux * 2 * k, q.y - uy * 2 * k); ctx.stroke();
+
+    // Dark joint seams
+    ctx.lineWidth = w * 0.92;
+    ctx.strokeStyle = 'rgba(5,3,2,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(p.x + ux * 1.5 * k, p.y + uy * 1.5 * k);
+    ctx.lineTo(p.x + ux * 4.5 * k, p.y + uy * 4.5 * k);
+    ctx.moveTo(q.x - ux * 1.5 * k, q.y - uy * 1.5 * k);
+    ctx.lineTo(q.x - ux * 4.5 * k, q.y - uy * 4.5 * k);
+    ctx.stroke();
+
+    // Bristles — cooler gray-brown
+    if (bristles) {
+      ctx.lineWidth = 0.75;
+      ctx.strokeStyle = 'rgba(160,140,120,0.42)';
+      ctx.beginPath();
+      let n = 0;
+      for (let m = 3 * k; m < d - 3 * k; m += 6 * k) {
+        for (const side of [-1, 1]) {
+          const j = jit[n++ % jit.length];
+          const bx = p.x + ux * m + nx * side * w * 0.42;
+          const by = p.y + uy * m + ny * side * w * 0.42;
+          const out = (2.5 + j * 3) * k;
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx + nx * side * out + ux * out * 1.1, by + ny * side * out + uy * out * 1.1);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Subtle rim light
+    ctx.lineWidth = Math.max(0.6, w * 0.14);
+    ctx.strokeStyle = 'rgba(180,155,130,0.22)';
+    ctx.beginPath();
+    ctx.moveTo(p.x + nx * lit * w * 0.33 + ux * 2 * k, p.y + ny * lit * w * 0.33 + uy * 2 * k);
+    ctx.lineTo(q.x + nx * lit * w * 0.33 - ux * 2 * k, q.y + ny * lit * w * 0.33 - uy * 2 * k);
+    ctx.stroke();
   }
 
   function leg(l, shadow) {
-    const hip = world((7 + Math.cos(l.a) * 20) * k, Math.sin(l.a) * 16 * k);
-    const lift = l.t < 1 ? Math.sin(Math.PI * l.t) * 7 * k : 0;
+    const sq = 1 - squeeze * 0.5, sy = 1 + squeeze * 0.3;
+    const breathe = Math.sin(clock / 400 + l.twitch) * 1.5 * k;
+    const hip = world(
+      (20 - l.i * 8.5) * k * sq,
+      l.s * (12 + breathe * 0.3) * k * sy
+    );
+    const lift = l.t < 1 ? Math.sin(Math.PI * l.t) * 9 * k : 0;
     const foot = { x: l.foot.x, y: l.foot.y - (shadow ? 0 : lift) };
+
     let dx = foot.x - hip.x, dy = foot.y - hip.y, d = Math.hypot(dx, dy) || 1;
-    const ankle = { x: foot.x - dx / d * 26 * k, y: foot.y - dy / d * 26 * k };
+    const ankle = { x: foot.x - dx / d * 24 * k, y: foot.y - dy / d * 24 * k };
     dx = ankle.x - hip.x; dy = ankle.y - hip.y; d = Math.hypot(dx, dy) || 1;
-    const h = 16 * k * (l.i < 2 ? -l.s : l.s); // front knees bow forward, back knees backward
-    const knee = { x: hip.x + dx / 2 - dy / d * h, y: hip.y + dy / 2 + dx / d * h };
-    segment(hip, knee, 11, shadow);
-    segment(knee, ankle, 8, shadow);
-    segment(ankle, foot, 4.5, shadow);
+    const L = Math.max(52 * k, d / 2);
+    const h = Math.sqrt(Math.max(0, L * L - d * d / 4)) * 0.78 * (l.i < 2 ? l.s : -l.s);
+    const knee = {
+      x: hip.x + dx / 2 - dy / d * h,
+      y: hip.y + dy / 2 + dx / d * h
+    };
+
+    tube(hip, knee, 10.5, shadow, l.jit, true);
+    tube(knee, ankle, 7.4, shadow, l.jit, true);
+    tube(ankle, foot, 4.2, shadow, l.jit, false);
+
+    if (!shadow) {
+      // knee knuckle — dark
+      ctx.fillStyle = '#2a1c15';
+      ctx.beginPath();
+      ctx.arc(knee.x, knee.y, 3.4 * k, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(160,135,110,0.28)';
+      ctx.beginPath();
+      ctx.arc(knee.x - 1.1 * k, knee.y - 1.1 * k, 1.3 * k, 0, Math.PI * 2);
+      ctx.fill();
+
+      // claw tip
+      ctx.strokeStyle = '#0e0906';
+      ctx.lineWidth = 1.6 * k;
+      ctx.beginPath();
+      ctx.moveTo(foot.x, foot.y);
+      ctx.lineTo(foot.x + (foot.x - ankle.x) * 0.22, foot.y + (foot.y - ankle.y) * 0.22);
+      ctx.stroke();
+    }
   }
 
-  function lobe(x, rx, ry, hair) {
-    const g = ctx.createRadialGradient(x + rx * 0.2, -ry * 0.25, 2, x, 0, rx);
-    g.addColorStop(0, '#7a4e3b'); g.addColorStop(0.65, '#3f2720'); g.addColorStop(1, '#1d1210');
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.ellipse(x, 0, rx, ry, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.lineWidth = 0.8;
-    ctx.strokeStyle = 'rgba(220,180,145,0.6)';
-    ctx.beginPath();
-    for (const p of hair) {
-      const px = x + Math.cos(p.a) * p.r * rx, py = Math.sin(p.a) * p.r * ry;
-      ctx.moveTo(px, py);
-      ctx.lineTo(px + Math.cos(p.a) * p.len * p.r - p.len * 0.5, py + Math.sin(p.a) * p.len * p.r);
+  function lobe(cx, cy, rx, ry, hair, sweep, dark) {
+    const lx = lightLocal.x, ly = lightLocal.y;
+    const g = ctx.createRadialGradient(
+      cx + lx * rx * 0.5, cy + ly * ry * 0.5, Math.max(1, rx * 0.06),
+      cx, cy, rx * 1.12
+    );
+    if (dark) {
+      // Abdomen — almost black-brown
+      g.addColorStop(0, '#4a3226');
+      g.addColorStop(0.38, '#2a1c15');
+      g.addColorStop(0.75, '#120c09');
+      g.addColorStop(1, '#070504');
+    } else {
+      // Prosoma — slightly lighter but still muted
+      g.addColorStop(0, '#5c4030');
+      g.addColorStop(0.4, '#352418');
+      g.addColorStop(0.8, '#18100c');
+      g.addColorStop(1, '#0a0705');
     }
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft rim
+    ctx.strokeStyle = 'rgba(110,90,70,0.14)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx * 0.94, ry * 0.94, 0, 0, Math.PI * 2);
     ctx.stroke();
+
+    // Fur layers — cooler, less orange
+    const layers = [
+      { w: 1.5, col: 'rgba(12,8,5,0.92)', lm: 1.3 },
+      { w: 1.05, col: 'rgba(70,52,40,0.72)', lm: 0.95 },
+      { w: 0.7, col: 'rgba(170,145,120,0.48)', lm: 0.62 }
+    ];
+    for (let li = 0; li < 3; li++) {
+      const L = layers[li];
+      ctx.lineWidth = L.w;
+      ctx.strokeStyle = L.col;
+      ctx.beginPath();
+      for (const h of hair) {
+        if (h.layer !== li) continue;
+        const px = cx + Math.cos(h.a) * h.r * rx;
+        const py = cy + Math.sin(h.a) * h.r * ry;
+        let dirX = Math.cos(h.a) * (1 - sweep) - sweep;
+        let dirY = Math.sin(h.a) * (1 - sweep);
+        const dl = Math.hypot(dirX, dirY) || 1;
+        dirX /= dl; dirY /= dl;
+        const cc = Math.cos(h.curl), cs = Math.sin(h.curl);
+        const rdx = dirX * cc - dirY * cs;
+        const rdy = dirX * cs + dirY * cc;
+        const len = h.len * L.lm * (0.55 + h.r * 0.6);
+        ctx.moveTo(px, py);
+        ctx.lineTo(px + rdx * len, py + rdy * len);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawFace() {
+    for (const s of [-1, 1]) {
+      ctx.save();
+      ctx.translate(30, s * 6.5);
+      ctx.rotate(s * 0.32);
+      const g = ctx.createLinearGradient(-9, 0, 11, 0);
+      g.addColorStop(0, '#2e1c14');
+      g.addColorStop(1, '#0e0805');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(2, 0, 9.5, 5.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#180f0a';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(9, 0);
+      ctx.quadraticCurveTo(13.5, s * 1.2, 11, s * 4.2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const s of [-1, 1]) {
+      const a = { x: 19, y: s * 10 };
+      const b = { x: 32, y: s * 15 };
+      const c = { x: 42, y: s * 11 };
+      ctx.strokeStyle = '#2a1c14';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(150,125,100,0.28)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y - s); ctx.lineTo(b.x, b.y - s); ctx.lineTo(c.x, c.y - s);
+      ctx.stroke();
+      ctx.fillStyle = '#1a100c';
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const eyes = [
+      [27, 3.0, 3.1], [23, 8.2, 1.9], [17, 3.6, 1.7], [15, 8.6, 2.1]
+    ];
+    for (const s of [-1, 1]) {
+      for (const [ex, ey, er] of eyes) {
+        ctx.fillStyle = '#030201';
+        ctx.beginPath();
+        ctx.arc(ex, s * ey, er, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(255,255,255,0.78)';
+        ctx.beginPath();
+        ctx.arc(ex + er * 0.3, s * ey - er * 0.32, er * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(140,165,210,0.28)';
+        ctx.beginPath();
+        ctx.arc(ex - er * 0.25, s * ey + er * 0.2, er * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
   }
 
   function torso() {
     ctx.save();
-    ctx.translate(body.x, body.y); ctx.rotate(body.a); ctx.scale(k, k);
-    const twitch = Math.sin(clock / 260) * 2;
-    ctx.strokeStyle = '#4a2f27'; ctx.lineWidth = 7;
-    for (const s of [-1, 1]) {   // feelers in front
-      ctx.beginPath(); ctx.moveTo(22, s * 9);
-      ctx.quadraticCurveTo(46, s * 22, 52 + s * twitch, s * 10); ctx.stroke();
-    }
-    ctx.shadowColor = 'rgba(196,181,253,0.55)'; ctx.shadowBlur = 16;
-    lobe(-42, 40, 31, rearHair);
-    lobe(7, 27, 22, frontHair);
-    ctx.shadowBlur = 0;
-    for (const s of [-1, 1]) {   // fangs and eyes
-      ctx.fillStyle = '#150c0a';
-      ctx.beginPath(); ctx.ellipse(35, s * 6, 9, 5, s * 0.2, 0, Math.PI * 2); ctx.fill();
-      for (const [x, y, r] of [[26, 3.5, 2.8], [24, 9, 1.8]]) {
-        ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(x, s * y, r, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x + 0.8, s * y - 0.8, r * 0.3, 0, Math.PI * 2); ctx.fill();
-      }
+    ctx.translate(body.x, body.y);
+    ctx.rotate(body.a);
+
+    const c = Math.cos(-body.a), s = Math.sin(-body.a);
+    lightLocal.x = LIGHT.x * c - LIGHT.y * s;
+    lightLocal.y = LIGHT.x * s + LIGHT.y * c;
+
+    const sq = 1 - squeeze * 0.5;
+    const sy = 1 + squeeze * 0.3;
+    ctx.scale(k * sq, k * sy);
+
+    const breath = Math.sin(clock / 380) * 0.9;
+    ctx.scale(1 + breath * 0.01, 1 + breath * 0.007);
+
+    // Abdomen
+    lobe(-44, 0, 40, 33, rearHair, 0.3, true);
+
+    // Dorsal blotches (darker)
+    ctx.save();
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = '#080504';
+    for (const [dx, dy, rx, ry] of [
+      [-10, -14, 6, 4], [-10, 14, 6, 4],
+      [-24, -11, 5, 3.5], [-24, 11, 5, 3.5],
+      [-38, 0, 6, 4], [-18, 0, 9, 5]
+    ]) {
+      ctx.beginPath();
+      ctx.ellipse(-44 + dx, dy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
+
+    // Waist
+    ctx.fillStyle = '#100a07';
+    ctx.beginPath();
+    ctx.ellipse(-13, 0, 7, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Prosoma
+    lobe(7, 0, 25, 21, frontHair, 0.12, false);
+
+    drawFace();
+
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      if (p.isLeg) {
+        ctx.fillRect(-p.size * 0.5, -p.size * 0.15, p.size, p.size * 0.3);
+      } else {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.size, p.size * 0.7, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   }
 
   function draw() {
     ctx.clearRect(0, 0, innerWidth, innerHeight);
     ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    drawParticles();
+    if (dead) return;
+
     const up = Math.sin(Math.PI * hop);
-    ctx.save();   // shadow stays on the ground
-    ctx.translate(10 + up * 20, 14 + up * 30);
+    const exploding = dying && !burstPending;
+    const blastScale = exploding ? 1 + (1 - blast) * 0.45 : 1;
+    const alpha = exploding ? Math.min(1, blast / 0.3) : 1;
+
+    // Shadow
+    ctx.save();
+    ctx.translate(8 + up * 16, 12 + up * 24);
+    ctx.globalAlpha = 0.9 * alpha;
     for (const l of legs) leg(l, true);
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    const c = world(-20 * k, 0);
-    ctx.beginPath(); ctx.ellipse(c.x, c.y, 62 * k, 28 * k, body.a, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
+    const c = world(-18 * k, 0);
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 60 * k, 27 * k, body.a, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
-    ctx.save();   // the spider grows a little while in the air
-    ctx.translate(body.x, body.y); ctx.scale(1 + up * 0.25, 1 + up * 0.25); ctx.translate(-body.x, -body.y);
+
+    // Spider
+    ctx.save();
+    ctx.translate(body.x, body.y);
+    const scale = blastScale * (1 + up * 0.22);
+    ctx.scale(scale, scale);
+    ctx.translate(-body.x, -body.y);
+    ctx.globalAlpha = alpha;
+
     for (const l of legs) leg(l, false);
     torso();
     ctx.restore();
   }
 
   function frame(time) {
-    const dt = Math.min(3, (time - last) / 16.7 || 1); // same speed on 60 and 120 Hz screens
-    last = time; clock = time;
-    update(dt); draw();
-    requestAnimationFrame(frame);
+    const dt = Math.min(3, (time - last) / 16.67 || 1);
+    last = time;
+    clock = time;
+    update(dt);
+    draw();
+    raf = requestAnimationFrame(frame);
   }
 
-  const note = document.createElement('p');
-  note.textContent = 'This spider can follow your touch.';
-  note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top, 0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.65);pointer-events:none';
-  document.body.appendChild(note);
+  let note = null;
+  if (!reduced) {
+    note = document.createElement('p');
+    note.textContent = 'This spider can follow your touch. Touch it and it will die.';
+    note.style.cssText = 'position:fixed;top:calc(14px + env(safe-area-inset-top,0px));left:16px;z-index:3;font:300 13px Inter,system-ui,sans-serif;color:rgba(255,255,255,0.7);pointer-events:none;max-width:90vw';
+    document.body.appendChild(note);
+  }
 
-  addEventListener('resize', resize);
+  on(window, 'resize', resize);
   resize();
-  if (!still) {
-    const move = (e) => { target.x = e.clientX; target.y = e.clientY; };
-    addEventListener('pointermove', move);
-    addEventListener('pointerdown', (e) => { move(e); if (hop >= 1) hop = 0; });
-    document.body.style.touchAction = 'none';
-    requestAnimationFrame(frame);
+
+  if (!reduced) {
+    const move = (e) => {
+      target.x = e.clientX;
+      target.y = e.clientY;
+    };
+
+    on(window, 'pointermove', move);
+
+    on(window, 'pointerdown', (e) => {
+      move(e);
+      if (isHit(e.clientX, e.clientY)) {
+        triggerBlast(e.clientX, e.clientY);
+      } else if (!dead && !dying && hop >= 1) {
+        hop = 0;
+      }
+    });
+
+    raf = requestAnimationFrame(frame);
+  } else {
+    draw();
   }
+
+  return () => {
+    cancelAnimationFrame(raf);
+    ac.abort();
+    canvas.remove();
+    if (note) note.remove();
+  };
 })();
